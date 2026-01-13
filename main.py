@@ -1,8 +1,17 @@
+import argparse
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from typing import List, Dict, Set, Optional
+from collections import Counter
+
 import requests
 from bs4 import BeautifulSoup
-from datetime import datetime
 import pandas as pd
 from openpyxl.utils import get_column_letter
+
 
 # ----------------------------------------
 # 1) oid -> 신문사 이름 매핑
@@ -18,87 +27,172 @@ OID_TO_NAME = {
     "030": "전자신문",
 }
 
-# ----------------------------------------
-# 2) 오늘 날짜 YYYYMMDD 문자열 반환
-# ----------------------------------------
-def get_today_str():
+DEFAULT_DATES_FILE = "dates.txt"
+DEFAULT_MAX_PAGE = 5
+DEFAULT_TIMEOUT = 10
+
+# ========================================
+# 콘솔: 한 줄 진행률 표시(B 방식)
+# ========================================
+def progress_line(msg: str, width: int = 120):
+    s = msg if len(msg) <= width else (msg[: width - 3] + "...")
+    sys.stdout.write("\r" + s.ljust(width))
+    sys.stdout.flush()
+
+def progress_done(msg: str = "", width: int = 120):
+    # 마지막 라인도 width만큼 덮어써서 잔상 제거 후 줄바꿈
+    if msg:
+        progress_line(msg, width=width)
+    else:
+        sys.stdout.write("\r" + (" " * width))
+        sys.stdout.flush()
+        sys.stdout.write("\r")
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+# ========================================
+# 날짜 유틸
+# ========================================
+def get_today_str() -> str:
     return datetime.today().strftime("%Y%m%d")
 
-# ----------------------------------------
-# 3) 엑셀 시트 열 너비 자동 조절
-# ----------------------------------------
+def normalize_date_str(s: str) -> str:
+    s = s.strip().replace(".", "-").replace("/", "-")
+    if re.fullmatch(r"\d{8}", s):
+        return s
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m:
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}"
+    raise ValueError(f"날짜 형식이 올바르지 않습니다: {s}")
+
+def daterange(start_yyyymmdd: str, end_yyyymmdd: str) -> List[str]:
+    start = datetime.strptime(start_yyyymmdd, "%Y%m%d")
+    end = datetime.strptime(end_yyyymmdd, "%Y%m%d")
+    if end < start:
+        raise ValueError(f"종료일이 시작일보다 빠릅니다: {start_yyyymmdd} ~ {end_yyyymmdd}")
+    out: List[str] = []
+    cur = start
+    while cur <= end:
+        out.append(cur.strftime("%Y%m%d"))
+        cur += timedelta(days=1)
+    return out
+
+def parse_range_string(range_str: str) -> List[str]:
+    # "2026-01-01~2026-01-05" / "20260101-20260105" 모두 허용
+    line = range_str.strip().replace("~", "-")
+    line = re.sub(r"\s+", "", line)
+    if "-" not in line:
+        raise ValueError("범위는 반드시 시작-종료 형식이어야 합니다. 예: 20260101-20260105")
+    a, b = line.split("-", 1)
+    return daterange(normalize_date_str(a), normalize_date_str(b))
+
+def parse_ranges_file(path: str) -> List[str]:
+    all_dates: List[str] = []
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = line.replace("~", "-")
+            line = re.sub(r"\s+", "", line)
+            if "-" in line:
+                a, b = line.split("-", 1)
+                all_dates.extend(daterange(normalize_date_str(a), normalize_date_str(b)))
+            else:
+                all_dates.append(normalize_date_str(line))
+    return sorted(set(all_dates))
+
+# ========================================
+# 엑셀 유틸
+# ========================================
 def autofit_worksheet_columns(ws, min_width=8, max_width=80, padding=2):
-    """
-    시트의 모든 열에 대해
-    - 셀 내용 길이를 기준으로 너비 자동 조절
-    - 너무 긴 값은 max_width까지만 확장
-    """
     for col_idx, col in enumerate(ws.columns, 1):
         max_len = 0
-
         for cell in col:
-            value = cell.value
-            if value is None:
+            v = cell.value
+            if v is None:
                 continue
-
-            text = str(value)
-            # 한글/영문 섞임 감안해서 약간 보정
-            length = len(text) * 1.1
-
+            length = len(str(v)) * 1.1
             if length > max_len:
                 max_len = length
+        ws.column_dimensions[get_column_letter(col_idx)].width = max(
+            min_width, min(max_len + padding, max_width)
+        )
 
-        adjusted = max(min_width, min(max_len + padding, max_width))
-        ws.column_dimensions[get_column_letter(col_idx)].width = adjusted
-
-# ----------------------------------------
-# 4) URL을 하이퍼링크로 변환
-# ----------------------------------------
 def apply_hyperlinks(ws, link_on_title=False):
-    """
-    url 열을 클릭 가능한 링크로 변환
-    (옵션) title 열에도 링크를 같이 걸 수 있음
-    """
-    # 헤더 행에서 열 위치 찾기
     headers = {cell.value: cell.col_idx for cell in ws[1]}
-
     col_url = headers.get("url")
     col_title = headers.get("title")
-
     if not col_url:
         return
 
     for row in range(2, ws.max_row + 1):
         cell_url = ws.cell(row=row, column=col_url)
         url_value = cell_url.value
-
         if not url_value:
             continue
-
-        # URL 셀을 하이퍼링크로 전환
         cell_url.hyperlink = url_value
         cell_url.style = "Hyperlink"
 
-        # (옵션) 제목에도 링크 적용
         if link_on_title and col_title:
             cell_title = ws.cell(row=row, column=col_title)
             if cell_title.value:
                 cell_title.hyperlink = url_value
                 cell_title.style = "Hyperlink"
 
-# ----------------------------------------
-# 5) 한 신문사(oid)에 대해 기사 링크 크롤링
-# ----------------------------------------
-def crawl_naver_paper_one_press(oid, date=None, max_page=5):
-    """
-    한 신문사(oid)에 대해 지면기사 리스트 페이지를 1~max_page까지 돌면서
-    https://n.news.naver.com/mnews/article/{oid} 로 시작하는 기사 링크만 수집
-    """
-    if date is None:
-        date = get_today_str()
+def save_articles_to_excel(articles: List[Dict], date_str: str, link_on_title: bool = True) -> Optional[str]:
+    if not articles:
+        return None
 
+    df = pd.DataFrame(articles)
+    df.insert(0, "no", range(1, len(df) + 1))
+    df = df[["no", "date", "oid", "press", "page", "title", "url", "summary"]]
+
+    filename = f"naver_news_all_{date_str}.xlsx"
+
+    with pd.ExcelWriter(filename, engine="openpyxl") as writer:
+        # ALL sheet
+        df.to_excel(writer, sheet_name="ALL", index=False)
+        ws_all = writer.book["ALL"]
+        apply_hyperlinks(ws_all, link_on_title=link_on_title)
+        autofit_worksheet_columns(ws_all)
+
+        # per-press sheets
+        for press_name, group in df.groupby("press"):
+            sheet = str(press_name)[:31]
+            group.to_excel(writer, sheet_name=sheet, index=False)
+            ws = writer.book[sheet]
+            apply_hyperlinks(ws, link_on_title=link_on_title)
+            autofit_worksheet_columns(ws)
+
+    return filename
+
+# ========================================
+# 크롤링
+# ========================================
+def to_absolute_nnews_url(href: str) -> str:
+    """
+    네이버가 상대경로를 주는 경우가 있어 보강.
+    - "/mnews/article/..." -> "https://n.news.naver.com/mnews/article/..."
+    """
+    if href.startswith("/"):
+        return "https://n.news.naver.com" + href
+    return href
+
+def crawl_naver_paper_one_press(
+    oid: str,
+    date: str,
+    max_page: int,
+    timeout: int,
+    d_idx: int,
+    d_total: int,
+    o_idx: int,
+    o_total: int,
+    progress_width: int = 120,
+) -> List[Dict]:
     base_url = "https://news.naver.com/main/list.naver"
     target_prefix = f"https://n.news.naver.com/mnews/article/{oid}"
+    press_name = OID_TO_NAME.get(oid, oid)
 
     headers = {
         "User-Agent": (
@@ -108,11 +202,18 @@ def crawl_naver_paper_one_press(oid, date=None, max_page=5):
         )
     }
 
-    press_name = OID_TO_NAME.get(oid, oid)  # 매핑에 없으면 oid 그대로
-    articles = []
-    seen_urls = set()
+    articles: List[Dict] = []
+    seen_urls: Set[str] = set()
+    last_added = 0
 
     for page in range(1, max_page + 1):
+        progress_line(
+            f"[{d_idx}/{d_total}] {date} | "
+            f"[{o_idx}/{o_total}] {press_name}({oid}) | "
+            f"page {page}/{max_page} | found {len(seen_urls)} (+{last_added})",
+            width=progress_width
+        )
+
         params = {
             "mode": "LPOD",
             "mid": "sec",
@@ -122,22 +223,20 @@ def crawl_naver_paper_one_press(oid, date=None, max_page=5):
             "page": page,
         }
 
-        print(f"▶ [{press_name}] 페이지 {page} 요청 중...")
-
-        resp = requests.get(base_url, params=params, headers=headers, timeout=10)
+        try:
+            resp = requests.get(base_url, params=params, headers=headers, timeout=timeout)
+        except requests.RequestException:
+            # 실패시 해당 신문사 중단
+            return articles
 
         if resp.status_code != 200:
-            print(f"  ⚠ 상태 코드 {resp.status_code} - 여기서 중단")
-            break
+            return articles
 
         soup = BeautifulSoup(resp.text, "html.parser")
+        before = len(seen_urls)
 
-        before_count = len(seen_urls)
-
-        # 페이지 내 모든 a 태그에서 원하는 prefix만 필터링
         for a in soup.find_all("a", href=True):
-            href = a["href"]
-
+            href = to_absolute_nnews_url(a["href"])
             if not href.startswith(target_prefix):
                 continue
 
@@ -147,8 +246,8 @@ def crawl_naver_paper_one_press(oid, date=None, max_page=5):
 
             if href in seen_urls:
                 continue
-            seen_urls.add(href)
 
+            seen_urls.add(href)
             articles.append(
                 {
                     "date": date,
@@ -157,81 +256,124 @@ def crawl_naver_paper_one_press(oid, date=None, max_page=5):
                     "page": page,
                     "title": title,
                     "url": href,
-                    "summary": "",  # 나중에 본문 요약 넣고 싶으면 여기서 채우기
+                    "summary": "",
                 }
             )
 
-        added = len(seen_urls) - before_count
-        print(f"  → 이 페이지에서 새로 찾은 기사: {added}개")
-
-        if added == 0:
-            print("  새 기사 링크가 없으므로 이 신문사 크롤링 종료")
+        last_added = len(seen_urls) - before
+        if last_added == 0:
             break
 
-    print(f"✅ [{press_name}] 전체 수집 기사 수: {len(articles)}개\n")
     return articles
 
-# ----------------------------------------
-# 6) 기사들을 엑셀 파일로 저장 (시트 분리 + 열 자동조절 + 링크 활성화)
-# ----------------------------------------
-def save_articles_to_excel(articles, date_str, link_on_title=False):
+# ========================================
+# 날짜 목록 결정 규칙(최종)
+# ========================================
+def resolve_dates(args, argv: List[str]) -> List[str]:
     """
-    - ALL 시트: 모든 기사
-    - 신문사별 시트: press(신문사 이름) 기준으로 나눈 시트
-    - 열 너비 자동 맞춤
-    - URL 하이퍼링크 활성화
-    - (옵션) 제목도 하이퍼링크 처리 가능
+    최종 규칙:
+    - --range가 있으면: 그 범위 사용
+    - --range가 없으면:
+        - dates.txt가 있으면: 파일 읽기
+        - dates.txt가 없으면: 오늘 날짜 1개만
+    (즉, --max-page만 바꿔도 정상 실행됨)
     """
-    if not articles:
-        print("저장할 기사가 없습니다.")
-        return
+    if args.date_range:
+        return parse_range_string(args.date_range)
 
-    df = pd.DataFrame(articles)
+    script_dir = os.path.dirname(os.path.abspath(argv[0]))
+    dates_path = os.path.join(script_dir, DEFAULT_DATES_FILE)
 
-    # no 컬럼 추가
-    df.insert(0, "no", range(1, len(df) + 1))
+    if os.path.exists(dates_path):
+        return parse_ranges_file(dates_path)
 
-    # 컬럼 순서 정리
-    df = df[["no", "date", "oid", "press", "page", "title", "url", "summary"]]
+    return [get_today_str()]
 
-    filename = f"naver_news_all_{date_str}.xlsx"
+# ========================================
+# 메인
+# ========================================
+def main():
+    parser = argparse.ArgumentParser(
+        description="네이버 지면기사 크롤링 → 날짜별 엑셀 생성 (진행률 한 줄 갱신)"
+    )
+    parser.add_argument(
+        "--range", dest="date_range",
+        help="날짜 범위 (예: 20260101-20260105 또는 2026-01-01~2026-01-05)"
+    )
+    parser.add_argument("--max-page", type=int, default=DEFAULT_MAX_PAGE)
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--link-on-title", action="store_true")
+    parser.add_argument("--oids", nargs="*", default=list(OID_TO_NAME.keys()))
+    parser.add_argument("--progress-width", type=int, default=120, help="진행률 라인 폭")
+    parser.add_argument("--summary", action="store_true", help="날짜별 신문사 수집 요약 출력")
+    args = parser.parse_args()
 
-    with pd.ExcelWriter(filename, engine="openpyxl") as writer:
-        # 1) ALL 시트
-        df.to_excel(writer, sheet_name="ALL", index=False)
-        ws_all = writer.book["ALL"]
-        apply_hyperlinks(ws_all, link_on_title=link_on_title)
-        autofit_worksheet_columns(ws_all)
+    try:
+        dates = resolve_dates(args, sys.argv)
+    except Exception as e:
+        print(f"❌ 날짜 설정 오류: {e}")
+        sys.exit(1)
 
-        # 2) 신문사별 시트
-        for press_name, group in df.groupby("press"):
-            safe_sheet_name = press_name[:31]  # 엑셀 시트 이름 31자 제한
-            group.to_excel(writer, sheet_name=safe_sheet_name, index=False)
-            ws_press = writer.book[safe_sheet_name]
-            apply_hyperlinks(ws_press, link_on_title=link_on_title)
-            autofit_worksheet_columns(ws_press)
+    print("========================================")
+    print("네이버 지면기사 크롤러 (최종 확정판)")
+    print(f"- 날짜 개수: {len(dates)}")
+    print(f"- 날짜: {dates[0]} ... {dates[-1]}" if len(dates) > 1 else f"- 날짜: {dates[0]}")
+    print(f"- OID 개수: {len(args.oids)} / {args.oids}")
+    print(f"- max_page: {args.max_page}, timeout: {args.timeout}s")
+    print("========================================")
+    print("진행중에는 같은 줄이 계속 갱신됩니다.\n")
 
-    print(f"💾 엑셀 저장 완료(링크 활성화 + 열 너비 자동조절): {filename}")
+    total_files = 0
+    t0_all = time.time()
 
-# ----------------------------------------
-# 7) 메인 실행부
-# ----------------------------------------
+    for d_idx, date in enumerate(dates, 1):
+        t0 = time.time()
+        all_articles: List[Dict] = []
+        per_press_counter = Counter()
+
+        for o_idx, oid in enumerate(args.oids, 1):
+            arts = crawl_naver_paper_one_press(
+                oid=oid,
+                date=date,
+                max_page=args.max_page,
+                timeout=args.timeout,
+                d_idx=d_idx,
+                d_total=len(dates),
+                o_idx=o_idx,
+                o_total=len(args.oids),
+                progress_width=args.progress_width,
+            )
+            all_articles.extend(arts)
+            if arts:
+                per_press_counter[arts[0]["press"]] += len(arts)
+            else:
+                # 매핑만으로 press 이름 기록(0개라도)
+                per_press_counter[OID_TO_NAME.get(oid, oid)] += 0
+
+        progress_done(
+            f"[{d_idx}/{len(dates)}] {date} | 수집 완료: {len(all_articles)}개 → 엑셀 저장 중...",
+            width=args.progress_width
+        )
+
+        filename = save_articles_to_excel(all_articles, date_str=date, link_on_title=args.link_on_title)
+        dt = time.time() - t0
+
+        if filename:
+            total_files += 1
+            print(f"💾 저장 완료: {filename} (기사 {len(all_articles)}개, {dt:.1f}s)")
+        else:
+            print(f"⚠ 저장할 기사가 없습니다. (엑셀 생성 안 함, {dt:.1f}s)")
+
+        if args.summary:
+            print("— 신문사별 수집 요약 —")
+            # 매핑 순서를 최대한 유지하며 출력
+            for oid in args.oids:
+                press = OID_TO_NAME.get(oid, oid)
+                print(f"  - {press}: {per_press_counter.get(press, 0)}개")
+            print()
+
+    dt_all = time.time() - t0_all
+    print(f"\n✅ 전체 완료: 생성된 엑셀 {total_files}개 / 날짜 {len(dates)}개 (총 {dt_all:.1f}s)")
+
 if __name__ == "__main__":
-    # 오늘 날짜 기준 (원하면 다른 날짜로 직접 지정 가능)
-    date = get_today_str()
-
-    # 크롤링할 신문사 oid 목록
-    oid_list = ["032", "015", "023", "009", "008", "011", "029", "030"]
-
-    all_articles = []
-
-    for oid in oid_list:
-        arts = crawl_naver_paper_one_press(oid, date=date, max_page=5)
-        all_articles.extend(arts)
-
-    print("=== 일부 미리보기 ===")
-    for i, a in enumerate(all_articles[:5], 1):
-        print(f"[{i}] ({a['press']} p{a['page']}) {a['title']} -> {a['url']}")
-
-    # 제목도 클릭 가능하게 하고 싶으면 link_on_title=True
-    save_articles_to_excel(all_articles, date_str=date, link_on_title=True)
+    main()
