@@ -1,0 +1,26 @@
+# 파이썬 캐시
+__pycache__/
+*.pyc
+
+# 빌드 산출물 (exe는 용량이 커서 저장소에 올리지 않음 — build_exe.bat으로 재빌드)
+build/
+build_basic/
+dist/
+dist_basic/
+dist_nuitka/
+*.spec
+nuitka-crash-report.xml
+nuitka_build.log
+
+# 수집 결과물 (개인 데이터)
+뉴스/
+뉴스_PDF/
+news_02/
+news_03/
+*.xlsx
+
+# 개인 설정/임시 파일
+gui_settings.json
+*.zip
+main - 복사본.py
+_dates.txt

@@ -16,9 +16,11 @@ import argparse
 import contextlib
 import json
 import os
+import platform
 import queue
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -38,8 +40,11 @@ from openpyxl.utils import get_column_letter
 from fpdf import FPDF
 from fpdf.enums import WrapMode
 
-import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
+except ImportError:  # tkinter 미설치 환경(예: 리눅스 서버)에서도 콘솔 모드는 동작
+    tk = None
 
 
 # ----------------------------------------
@@ -84,14 +89,183 @@ OUTPUT_ROOT = "뉴스"  # 엑셀 저장 최상위 폴더(아래에 월별 YYYYMM
 
 PDF_OUTPUT_ROOT = "뉴스_PDF"
 DEFAULT_PDF_TOP = 20  # 신문사당 PDF 본문 최대 기사 수
-KOREAN_FONT_PATH = r"C:\Windows\Fonts\malgun.ttf"
-KOREAN_FONT_BOLD_PATH = r"C:\Windows\Fonts\malgunbd.ttf"
+
+# OS별 한글 폰트 후보 (일반체, 굵은체). 굵은체가 없으면 일반체로 대체.
+# fpdf2는 TrueType(.ttf)만 지원하므로 CFF 기반 OTF(Noto CJK 등)는 제외.
+KOREAN_FONT_CANDIDATES = {
+    "Windows": [
+        (r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\malgunbd.ttf"),
+    ],
+    "Darwin": [  # macOS
+        ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", None),
+        ("/Library/Fonts/AppleGothic.ttf", None),
+        (os.path.expanduser("~/Library/Fonts/NanumGothic.ttf"),
+         os.path.expanduser("~/Library/Fonts/NanumGothicBold.ttf")),
+    ],
+    "Linux": [
+        ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+         "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"),
+        ("/usr/share/fonts/nanum/NanumGothic.ttf",
+         "/usr/share/fonts/nanum/NanumGothicBold.ttf"),
+        (os.path.expanduser("~/.local/share/fonts/NanumGothic.ttf"),
+         os.path.expanduser("~/.local/share/fonts/NanumGothicBold.ttf")),
+    ],
+}
+
+
+def find_korean_font() -> Tuple[str, str]:
+    """(일반체, 굵은체) 한글 폰트 파일 경로를 OS별 후보에서 찾는다.
+    굵은체가 없으면 일반체를 대신 쓰고, 아예 없으면 설치 안내와 함께 실패."""
+    for regular, bold in KOREAN_FONT_CANDIDATES.get(platform.system(), []):
+        if os.path.exists(regular):
+            if not (bold and os.path.exists(bold)):
+                bold = regular
+            return regular, bold
+    raise RuntimeError(
+        "PDF용 한글 폰트를 찾지 못했습니다. "
+        "(macOS: AppleGothic 확인 / Linux: sudo apt install fonts-nanum 후 재시도)"
+    )
+
+
+DEFAULT_PDF_FONT_SIZE = 11  # PDF 본문 글자 크기(pt). 제목은 +3, 메타정보는 -2로 비례
+
+# PDF 글꼴 선택 목록: 표시명 → (일반체, 굵은체 또는 None). 존재하는 것만 GUI에 노출.
+# fpdf2는 TrueType(.ttf)만 지원하므로 CFF 기반 OTF/TTC는 제외.
+PDF_FONT_CHOICES = {
+    "맑은 고딕": (r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\malgunbd.ttf"),
+    "나눔고딕": (r"C:\Windows\Fonts\NanumGothic.ttf", r"C:\Windows\Fonts\NanumGothicBold.ttf"),
+    "나눔바른고딕": (r"C:\Windows\Fonts\NanumBarunGothic.ttf", r"C:\Windows\Fonts\NanumBarunGothicBold.ttf"),
+    "AppleGothic": ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", None),
+    "나눔고딕(Linux)": ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+                     "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"),
+}
+
+
+def available_pdf_fonts() -> Dict[str, Tuple[str, Optional[str]]]:
+    return {name: paths for name, paths in PDF_FONT_CHOICES.items() if os.path.exists(paths[0])}
+
+
+def resolve_pdf_font(name: str = "", custom_path: str = "") -> Tuple[str, str]:
+    """선택한 글꼴의 (일반체, 굵은체) 파일 경로.
+    직접 지정한 ttf가 있으면 그것을, 목록 선택이면 해당 폰트를, 없으면 OS 기본."""
+    if custom_path and os.path.exists(custom_path):
+        return custom_path, custom_path
+    fonts = available_pdf_fonts()
+    if name in fonts:
+        regular, bold = fonts[name]
+        return regular, (bold if bold and os.path.exists(bold) else regular)
+    return find_korean_font()
+
+
+def open_folder(path: str):
+    """탐색기/파인더/파일관리자로 폴더 열기 (OS별 분기)"""
+    if sys.platform == "win32":
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
 
 # 기사 본문 안에 섞여 나오는 이미지 캡션/동영상 영역 등 노이즈 제거용
 BODY_NOISE_SELECTORS = ".end_photo_org, .img_desc, .vod_area, script, style"
 
-# GUI에서 마지막으로 선택한 값(출력 옵션/날짜/신문사/PDF 옵션) 저장 파일
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_settings.json")
+def is_frozen() -> bool:
+    # PyInstaller는 sys.frozen, Nuitka는 __compiled__ 전역으로 판별
+    return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
+
+
+def app_base_dir() -> str:
+    """설정/데이터 파일의 기준 폴더.
+    onefile exe에서는 __file__이 실행마다 새로 풀리는 임시 폴더를 가리켜
+    (종료 시 삭제됨 → 설정이 기억 안 되는 원인) exe 위치를 대신 쓴다."""
+    if is_frozen():
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+# GUI에서 마지막으로 선택한 값(출력 옵션/날짜/신문사/PDF 옵션 등) 저장 파일
+SETTINGS_FILE = os.path.join(app_base_dir(), "gui_settings.json")
+
+# ----------------------------------------
+# 저장소 기준 폴더(비우면 현재 폴더). 아래에 뉴스/뉴스_PDF 폴더가 생성된다.
+# ----------------------------------------
+OUTPUT_BASE_DIR = ""
+
+
+def set_output_base(path: str):
+    global OUTPUT_BASE_DIR
+    OUTPUT_BASE_DIR = (path or "").strip()
+
+
+def excel_root() -> str:
+    return os.path.join(OUTPUT_BASE_DIR, OUTPUT_ROOT) if OUTPUT_BASE_DIR else OUTPUT_ROOT
+
+
+def pdf_root() -> str:
+    return os.path.join(OUTPUT_BASE_DIR, PDF_OUTPUT_ROOT) if OUTPUT_BASE_DIR else PDF_OUTPUT_ROOT
+
+# ----------------------------------------
+# Windows 시스템 등록(시작프로그램 / 작업 스케줄러)
+# ----------------------------------------
+STARTUP_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APP_NAME = "NaverNewsCrawler"
+SCHED_TASK_NAME = "NaverNewsCrawler_Daily"
+
+
+def launch_command(extra_args: str = "") -> str:
+    # 지금 실행 중인 형태(exe 또는 python 스크립트) 그대로 다시 실행하는 명령
+    if is_frozen():
+        cmd = f'"{os.path.abspath(sys.executable)}"'
+    else:
+        cmd = f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+    return f"{cmd} {extra_args}".strip()
+
+
+def startup_register():
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, launch_command())
+
+
+def startup_unregister():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, STARTUP_APP_NAME)
+    except FileNotFoundError:
+        pass
+
+
+def startup_is_registered() -> bool:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_RUN_KEY) as key:
+            winreg.QueryValueEx(key, STARTUP_APP_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _schtasks(args: List[str]):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # schtasks는 콘솔 코드페이지(한국어 Windows는 CP949)로 출력하므로 oem으로 디코딩
+    return subprocess.run(["schtasks", *args], capture_output=True, text=True,
+                          encoding="oem", errors="replace", creationflags=flags)
+
+
+def scheduler_register(time_hhmm: str, extra_args: str):
+    result = _schtasks(["/Create", "/F", "/SC", "DAILY", "/TN", SCHED_TASK_NAME,
+                        "/ST", time_hhmm, "/TR", launch_command(extra_args)])
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout or "").strip())
+
+
+def scheduler_unregister():
+    _schtasks(["/Delete", "/F", "/TN", SCHED_TASK_NAME])
+
+
+def scheduler_is_registered() -> bool:
+    return _schtasks(["/Query", "/TN", SCHED_TASK_NAME]).returncode == 0
 
 # ========================================
 # 본문 요청 딜레이(사용자 설정 없이 자동)
@@ -482,7 +656,7 @@ def build_output_path(date_str: str, suffix: str = "", run_stamp: str = "") -> s
     # 뉴스/202606/naver_news_all_20260612_1030.xlsx 형태로 경로 구성(폴더 자동 생성)
     # run_stamp(실행 시각 HHMM)가 있으면 붙여서 실행할 때마다 새 파일을 만든다
     month = date_str[:6] if len(date_str) >= 6 and date_str[:6].isdigit() else "기타"
-    out_dir = os.path.join(OUTPUT_ROOT, month)
+    out_dir = os.path.join(excel_root(), month)
     os.makedirs(out_dir, exist_ok=True)
     stamp = f"_{run_stamp}" if run_stamp else ""
     return os.path.join(out_dir, f"naver_news_all_{date_str}{stamp}{suffix}.xlsx")
@@ -491,11 +665,14 @@ def save_articles_to_excel(articles: List[Dict], date_str: str, link_on_title: b
                            rankings: Optional[List[Dict]] = None,
                            office_top: Optional[List[Dict]] = None,
                            agenda_opts: Optional[Dict] = None,
-                           run_stamp: str = "") -> Optional[Tuple[str, int]]:
+                           run_stamp: str = "",
+                           file_label: str = "") -> Optional[Tuple[str, int]]:
+    """file_label을 주면 파일명 날짜 부분을 수집 날짜 대신 그 값(예: 오늘)으로 쓴다."""
     if not articles:
         return None
 
-    filename = build_output_path(date_str, run_stamp=run_stamp)
+    label = file_label or date_str
+    filename = build_output_path(label, run_stamp=run_stamp)
 
     # 같은 날짜 파일이 이미 있으면 기존 기사와 병합(URL 기준 중복 제거, 새 기사만 추가)
     if os.path.exists(filename):
@@ -517,7 +694,7 @@ def save_articles_to_excel(articles: List[Dict], date_str: str, link_on_title: b
     except PermissionError:
         # 파일이 엑셀 등에서 열려 있어 잠긴 경우: 번호를 붙인 새 파일로 저장
         for n in range(2, 100):
-            alt = build_output_path(date_str, f"_{n}", run_stamp=run_stamp)
+            alt = build_output_path(label, f"_{n}", run_stamp=run_stamp)
             if os.path.exists(alt):
                 continue
             try:
@@ -748,11 +925,20 @@ def fetch_article_body(session: requests.Session, url: str, timeout: int) -> Tup
     return article, None
 
 
-def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str):
+def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
+              font_size: int = DEFAULT_PDF_FONT_SIZE,
+              font_files: Optional[Tuple[str, str]] = None):
     pdf = FPDF(format="A4")
     pdf.set_auto_page_break(auto=True, margin=15)
-    pdf.add_font("Malgun", "", KOREAN_FONT_PATH)
-    pdf.add_font("Malgun", "B", KOREAN_FONT_BOLD_PATH)
+    font_regular, font_bold = font_files or find_korean_font()
+    pdf.add_font("Malgun", "", font_regular)
+    pdf.add_font("Malgun", "B", font_bold)
+
+    size_title = font_size + 3
+    size_meta = max(7, font_size - 2)
+
+    def hgt(pt: float) -> float:
+        return round(pt * 0.62, 1)  # 글자 크기에 비례한 줄 높이
 
     # multi_cell 기본값(new_x=RIGHT)을 쓰면 커서가 오른쪽에 남아 다음 full-width
     # multi_cell의 가용 폭이 거의 0이 되어 무한루프에 빠지므로, 매번 왼쪽 여백으로 복귀시킨다.
@@ -762,38 +948,54 @@ def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str):
 
     for art in articles:
         pdf.add_page()
-        pdf.set_font("Malgun", "B", 14)
-        line(art["title"], 8)
+        pdf.set_font("Malgun", "B", size_title)
+        line(art["title"], hgt(size_title))
         pdf.ln(2)
 
         meta = " | ".join(v for v in (art["press"], art["date"], art["reporter"]) if v)
-        pdf.set_font("Malgun", "", 9)
+        pdf.set_font("Malgun", "", size_meta)
         if meta:
-            line(meta, 5)
-        line(art["url"], 5)
+            line(meta, hgt(size_meta))
+        line(art["url"], hgt(size_meta))
         pdf.ln(4)
 
-        pdf.set_font("Malgun", "", 11)
-        line(art["body"], 7)
+        pdf.set_font("Malgun", "", font_size)
+        line(art["body"], hgt(font_size))
 
     if failures:
         pdf.add_page()
-        pdf.set_font("Malgun", "B", 12)
-        line("수집 실패 목록", 8)
+        pdf.set_font("Malgun", "B", font_size + 1)
+        line("수집 실패 목록", hgt(font_size + 1))
         pdf.ln(2)
-        pdf.set_font("Malgun", "", 10)
+        pdf.set_font("Malgun", "", size_meta + 1)
         for fail in failures:
-            line(f"- {fail['url']} : {fail['reason']}", 6)
+            line(f"- {fail['url']} : {fail['reason']}", hgt(size_meta + 1))
 
     pdf.output(out_path)
 
 
 def build_pdf_output_path(label: str, mode: str, run_stamp: str = "") -> str:
     month = label[:6] if len(label) >= 6 and label[:6].isdigit() else "기타"
-    out_dir = os.path.join(PDF_OUTPUT_ROOT, month)
+    out_dir = os.path.join(pdf_root(), month)
     os.makedirs(out_dir, exist_ok=True)
     stamp = f"_{run_stamp}" if run_stamp else ""
     return os.path.join(out_dir, f"news_pdf_{mode}_{label}{stamp}.pdf")
+
+
+def build_pdf_split_dir(date: str, run_stamp: str = "") -> str:
+    # 기사별 개별 PDF 저장 폴더: 뉴스_PDF/202607/기사별_20260707_1030/
+    month = date[:6] if len(date) >= 6 and date[:6].isdigit() else "기타"
+    stamp = f"_{run_stamp}" if run_stamp else ""
+    out_dir = os.path.join(pdf_root(), month, f"기사별_{date}{stamp}")
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
+def sanitize_filename(name: str, max_len: int = 40) -> str:
+    # Windows 파일명 금지 문자 제거 + 길이 제한
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', ' ', name)
+    name = re.sub(r'\s+', ' ', name).strip()
+    return name[:max_len].rstrip() or "제목없음"
 
 # ========================================
 # HTTP 세션(재시도 + 백오프)
@@ -839,16 +1041,14 @@ def resolve_dates(args, argv: List[str]):
         - dates.txt가 없으면: 오늘 날짜 1개만
     (즉, --max-page만 바꿔도 정상 실행됨)
     """
+    if getattr(args, "today", False):  # 스케줄러 자동 실행용: dates.txt 무시하고 오늘만
+        return [get_today_str()], {}
+
     if args.date_range:
         return parse_range_string(args.date_range), {}
 
     # exe로 빌드된 경우 exe 폴더, 스크립트면 스크립트 폴더 → 그다음 현재 폴더 순으로 탐색
-    if getattr(sys, "frozen", False):
-        base_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        base_dir = os.path.dirname(os.path.abspath(argv[0]))
-
-    for d in (base_dir, os.getcwd()):
+    for d in (app_base_dir(), os.getcwd()):
         dates_path = os.path.join(d, DEFAULT_DATES_FILE)
         if os.path.exists(dates_path):
             print(f"[정보] 날짜 파일 사용: {dates_path}")
@@ -895,48 +1095,85 @@ def collect_rankings(session, date: str, oids: List[str], timeout: int, delay: f
 
 
 def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
-                 timeout: int, progress_width: int = 120, run_stamp: str = "") -> Optional[str]:
+                 timeout: int, progress_width: int = 120, run_stamp: str = "",
+                 split: bool = False, label: str = "",
+                 pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
+                 pdf_font_files: Optional[Tuple[str, str]] = None) -> Optional[str]:
     """수집해 둔 랭킹에서 신문사당 상위 pdf_top건 본문을 받아 PDF 생성.
-    같은 이름의 PDF가 이미 있으면 본문 요청 없이 건너뜀. 반환: 생성 경로 또는 None
-    본문 요청 딜레이는 언론사 수에 비례해 자동 결정(pick_body_delay)."""
-    out_path = build_pdf_output_path(date, "top20", run_stamp=run_stamp)
-    if os.path.exists(out_path):
-        print(f"[정보] PDF가 이미 있어 본문 수집을 건너뜁니다: {out_path}")
-        return None
-
+    - split=False: 전체 기사를 하나의 PDF로 묶음 → news_pdf_top20_날짜_시각.pdf
+    - split=True : 기사별 개별 PDF        → 기사별_날짜_시각\\NNN_신문사_제목.pdf
+    - label: 파일명 날짜 부분을 수집 날짜 대신 이 값(예: 오늘)으로 사용
+    본문 요청 딜레이는 언론사 수에 비례해 자동 결정(pick_body_delay).
+    반환: 생성된 파일(묶음) 또는 폴더(기사별) 경로, 실패 시 None"""
+    name_label = label or date
     per_press_count = Counter()
     seen = set()
-    urls: List[str] = []
+    items: List[Dict] = []  # 랭킹 항목(url/press/rank/title) — 진행 표시에 활용
     for r in rankings:  # crawl_press_ranking이 rank순으로 정렬해 반환
         if per_press_count[r["press"]] >= pdf_top or r["url"] in seen:
             continue
         seen.add(r["url"])
         per_press_count[r["press"]] += 1
-        urls.append(r["url"])
+        items.append(r)
 
-    if not urls:
+    if not items:
         print("[경고] PDF 대상 기사가 없습니다(랭킹 미수집).")
         return None
 
+    if not split:
+        out_path = build_pdf_output_path(name_label, "top20", run_stamp=run_stamp)
+        if os.path.exists(out_path):
+            print(f"[정보] PDF가 이미 있어 본문 수집을 건너뜁니다: {out_path}")
+            return None
+
     n_press = len(per_press_count)
-    print(f"[정보] PDF 본문 수집 대상: {len(urls)}건 (신문사당 최대 {pdf_top}건, 딜레이 자동: {n_press}곳 기준)")
+    total = len(items)
+    print(f"[정보] PDF 본문 수집 대상: {total}건 "
+          f"(신문사 {n_press}곳 × 최대 {pdf_top}건, 딜레이 자동) → "
+          f"{'기사별 개별 PDF' if split else '단일 PDF 묶음'}")
+
     articles: List[Dict] = []
     failures: List[Dict] = []
-    for i, url in enumerate(urls, 1):
-        progress_line(f"{date} | PDF 본문 [{i}/{len(urls)}] {url}", width=progress_width)
-        article, err = fetch_article_body(session, url, timeout)
+    for i, it in enumerate(items, 1):
+        title_short = (it.get("title") or "")[:28]
+        progress_line(
+            f"{date} | 본문 수집 [{i}/{total}] {it['press']} {it.get('rank', '?')}위: {title_short}",
+            width=progress_width,
+        )
+        article, err = fetch_article_body(session, it["url"], timeout)
         if article:
             articles.append(article)
         else:
-            failures.append({"url": url, "reason": err})
-        if i < len(urls):
+            failures.append({"url": it["url"], "reason": err})
+            progress_clear(progress_width)
+            print(f"[경고] 본문 실패 [{i}/{total}] {it['press']}: {err}")
+        if i < total:
             time.sleep(pick_body_delay(n_press))
-    progress_done()
+    progress_done(f"{date} | 본문 수집 완료: 성공 {len(articles)}건 / 실패 {len(failures)}건",
+                  width=progress_width)
 
     if not articles:
         print("[경고] 본문 수집에 성공한 기사가 없어 PDF를 만들지 않습니다.")
         return None
-    build_pdf(articles, failures, out_path)
+
+    if split:
+        out_dir = build_pdf_split_dir(name_label, run_stamp=run_stamp)
+        for idx, art in enumerate(articles, 1):
+            progress_line(f"{date} | PDF 생성 [{idx}/{len(articles)}] {art['title'][:30]}",
+                          width=progress_width)
+            fname = (f"{idx:03d}_{sanitize_filename(art['press'], 12)}_"
+                     f"{sanitize_filename(art['title'], 30)}.pdf")
+            build_pdf([art], [], os.path.join(out_dir, fname),
+                      font_size=pdf_font_size, font_files=pdf_font_files)
+        progress_done()
+        if failures:
+            with open(os.path.join(out_dir, "수집실패목록.txt"), "w", encoding="utf-8") as f:
+                for fail in failures:
+                    f.write(f"{fail['url']} : {fail['reason']}\n")
+        print(f"[저장] 기사별 PDF 저장 완료: {out_dir} (기사 {len(articles)}건, 실패 {len(failures)}건)")
+        return out_dir
+
+    build_pdf(articles, failures, out_path, font_size=pdf_font_size, font_files=pdf_font_files)
     print(f"[저장] PDF 저장 완료: {out_path} (기사 {len(articles)}건, 실패 {len(failures)}건)")
     return out_path
 
@@ -944,6 +1181,11 @@ def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
 # 콘솔(CLI) 모드
 # ========================================
 def main():
+    # 콘솔 없이 실행(pythonw/스케줄러)되면 stdout이 None이라 진행률 출력에서 죽음 → 무시로 대체
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     # 출력을 파일/파이프로 넘기거나(예: > log.txt) 콘솔 코드페이지가 cp949여도
     # 한글이 깨지거나 인코딩 에러로 멈추지 않도록 표준 출력을 UTF-8로 고정
     for stream in (sys.stdout, sys.stderr):
@@ -958,8 +1200,14 @@ def main():
     )
     parser.add_argument("--cli", action="store_true",
                         help="GUI 없이 콘솔 모드로 기본 설정 실행(dates.txt 또는 오늘 날짜)")
+    parser.add_argument("--today", action="store_true",
+                        help="dates.txt를 무시하고 오늘 날짜만 수집 (스케줄러 자동 실행용)")
     parser.add_argument("--range", dest="date_range",
                         help="날짜 범위 (예: 20260101-20260105 또는 2026-01-01~2026-01-05)")
+    parser.add_argument("--out-dir", default="",
+                        help="엑셀/PDF 저장 기준 폴더 (기본: 현재 폴더 아래 뉴스/뉴스_PDF)")
+    parser.add_argument("--name-today", action="store_true",
+                        help="파일명을 수집 날짜 대신 오늘 날짜로 저장")
     parser.add_argument("--max-page", type=int, default=DEFAULT_MAX_PAGE)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="목록 페이지 요청 간 대기 시간(초)")
@@ -976,7 +1224,16 @@ def main():
     parser.add_argument("--pdf-top", type=int, default=DEFAULT_PDF_TOP,
                         help=f"신문사당 '많이 본 뉴스' 랭킹 상위 몇 건까지 본문을 PDF에 담을지 "
                              f"(기본 {DEFAULT_PDF_TOP}=TOP20 전체, 줄이면 요청 수·시간 비례 감소)")
+    parser.add_argument("--pdf-split", action="store_true",
+                        help="PDF를 기사별 개별 파일로 저장 (기본: 하나의 PDF로 묶음)")
+    parser.add_argument("--pdf-font", default="",
+                        help="PDF 한글 글꼴 ttf 파일 경로 (기본: OS 자동 탐색)")
+    parser.add_argument("--pdf-font-size", type=int, default=DEFAULT_PDF_FONT_SIZE,
+                        help=f"PDF 본문 글자 크기 pt (기본 {DEFAULT_PDF_FONT_SIZE}, 제목 +3/메타 -2 비례)")
     args = parser.parse_args()
+
+    if args.out_dir:
+        set_output_base(args.out_dir)
 
     if args.oids == ["all"]:
         args.oids = list(OID_TO_NAME.keys())
@@ -1002,7 +1259,12 @@ def main():
     print(f"- OID 개수: {len(args.oids)} / {args.oids}")
     print(f"- max_page: {args.max_page}, timeout: {args.timeout}s, delay: {args.delay}s")
     print(f"- retries: {args.retries}, backoff: {args.backoff}")
-    print(f"- PDF 생성: {'예 (신문사당 ' + str(args.pdf_top) + '건, 딜레이 자동)' if args.pdf else '아니오(엑셀만)'}")
+    pdf_mode_txt = "기사별 개별 파일" if args.pdf_split else "하나로 묶음"
+    print(f"- PDF 생성: {'예 (신문사당 ' + str(args.pdf_top) + '건, ' + pdf_mode_txt + ', 글자 ' + str(args.pdf_font_size) + 'pt, 딜레이 자동)' if args.pdf else '아니오(엑셀만)'}")
+    if args.out_dir:
+        print(f"- 저장 폴더: {args.out_dir}")
+    if args.name_today:
+        print("- 파일명: 오늘 날짜 기준")
     if agenda_opts:
         print(f"- 의제비교 설정(dates.txt): {agenda_opts}")
     print("========================================")
@@ -1014,6 +1276,12 @@ def main():
     t0_all = time.time()
     # 출력 파일명에 붙는 실행 시각(HHMM) — 실행할 때마다 새 파일 생성
     run_stamp = datetime.now().strftime("%H%M")
+    # 파일명을 오늘 날짜로 저장하는 옵션(수집 날짜와 무관하게 실행일 기준)
+    file_label = get_today_str() if args.name_today else ""
+    if file_label and len(dates) > 1:
+        print("[정보] 오늘 날짜 파일명 옵션: 기간 수집 시 엑셀은 한 파일로 병합되고, "
+              "묶음 PDF는 첫 날짜만 생성됩니다.")
+    pdf_font_files = resolve_pdf_font(custom_path=args.pdf_font) if args.pdf else None
 
     # 언론사별 가장 많이 본 뉴스(실시간 1시간 집계 스냅샷)는 실행 시점 데이터라
     # 한 번만 수집하고 오늘 날짜 파일에만 넣는다
@@ -1050,6 +1318,7 @@ def main():
             office_top=office_top if date == today else None,
             agenda_opts=agenda_opts,
             run_stamp=run_stamp,
+            file_label=file_label,
         )
         dt = time.time() - t0
 
@@ -1063,7 +1332,9 @@ def main():
         if args.pdf:
             make_top_pdf(session, date, rankings, args.pdf_top,
                          args.timeout, progress_width=args.progress_width,
-                         run_stamp=run_stamp)
+                         run_stamp=run_stamp, split=args.pdf_split,
+                         label=file_label, pdf_font_size=args.pdf_font_size,
+                         pdf_font_files=pdf_font_files)
 
         if args.summary:
             print("— 신문사별 수집 요약 —")
@@ -1080,10 +1351,11 @@ def main():
 # GUI 모드
 # ========================================
 class _QueueWriter:
-    """크롤링 함수들의 print/진행률(\r) 출력을 GUI 로그로 넘기는 stdout 대체.
-    \r로 갱신되는 중간 진행률은 버리고 줄바꿈으로 확정된 줄만 로그에 남긴다."""
+    """크롤링 함수들의 print/진행률(\r) 출력을 GUI로 넘기는 stdout 대체.
+    - 줄바꿈으로 확정된 줄   → ("line", 내용)  : 로그창에 쌓임
+    - \r로 갱신되는 진행 상황 → ("status", 내용): 상태줄에 실시간 표시"""
 
-    def __init__(self, q: "queue.Queue[str]"):
+    def __init__(self, q: "queue.Queue[tuple]"):
         self.q = q
         self._buf = ""
 
@@ -1093,20 +1365,23 @@ class _QueueWriter:
             line, self._buf = self._buf.split("\n", 1)
             line = line.split("\r")[-1].strip()
             if line:
-                self.q.put(line)
+                self.q.put(("line", line))
         if "\r" in self._buf:
             self._buf = self._buf.split("\r")[-1]
+            status = self._buf.strip()
+            if status:
+                self.q.put(("status", status))
 
     def flush(self):
         pass
 
 
 class PdfGuiApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root):
         self.root = root
         root.title("네이버 지면뉴스 수집 (Excel / PDF)")
 
-        self.log_queue: "queue.Queue[str]" = queue.Queue()
+        self.log_queue: "queue.Queue[tuple]" = queue.Queue()
         self.worker: threading.Thread | None = None
         self.last_out_dir: str | None = None
 
@@ -1116,7 +1391,15 @@ class PdfGuiApp:
         # excel: 엑셀만 / excel_pdf: 엑셀+PDF / pdf_only: PDF만(TOP 랭킹 본문)
         self.output_mode = tk.StringVar(value=settings.get("output_mode", "excel"))
         self.date_var = tk.StringVar(value=settings.get("date_range") or get_today_str())
+        self.out_dir_var = tk.StringVar(value=settings.get("out_dir", ""))
+        self.name_today_var = tk.BooleanVar(value=settings.get("name_today", False))
         self.pdf_top_var = tk.IntVar(value=settings.get("pdf_top", DEFAULT_PDF_TOP))
+        self.pdf_split_var = tk.BooleanVar(value=settings.get("pdf_split", False))
+        self.pdf_font_var = tk.StringVar(value=settings.get("pdf_font_name", ""))
+        self.pdf_font_custom = settings.get("pdf_font_custom", "")
+        self.pdf_font_size_var = tk.IntVar(value=settings.get("pdf_font_size", DEFAULT_PDF_FONT_SIZE))
+        self.sched_time_var = tk.StringVar(value=settings.get("sched_time", "07:00"))
+        self.status_var = tk.StringVar(value="대기 중")
         self.oid_vars: dict[str, tk.BooleanVar] = {}
         self._saved_oids = saved_oids
 
@@ -1137,11 +1420,22 @@ class PdfGuiApp:
             pdf_top = self.pdf_top_var.get()
         except tk.TclError:
             pdf_top = DEFAULT_PDF_TOP
+        try:
+            pdf_font_size = self.pdf_font_size_var.get()
+        except tk.TclError:
+            pdf_font_size = DEFAULT_PDF_FONT_SIZE
         data = {
             "output_mode": self.output_mode.get(),
             "date_range": self.date_var.get().strip(),
+            "out_dir": self.out_dir_var.get().strip(),
+            "name_today": self.name_today_var.get(),
             "oids": [oid for oid, v in self.oid_vars.items() if v.get()],
             "pdf_top": pdf_top,
+            "pdf_split": self.pdf_split_var.get(),
+            "pdf_font_name": self.pdf_font_var.get(),
+            "pdf_font_custom": self.pdf_font_custom,
+            "pdf_font_size": pdf_font_size,
+            "sched_time": self.sched_time_var.get().strip(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -1174,6 +1468,18 @@ class PdfGuiApp:
         ttk.Label(date_row, text="날짜(하루: 20260701 / 범위: 20260701-20260703):").pack(side="left")
         ttk.Entry(date_row, textvariable=self.date_var, width=24).pack(side="left", padx=(4, 0))
 
+        save_row = ttk.Frame(self.crawl_frame)
+        save_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(save_row, text="저장 폴더:").pack(side="left")
+        ttk.Entry(save_row, textvariable=self.out_dir_var, width=44).pack(side="left", padx=(4, 4))
+        ttk.Button(save_row, text="찾아보기", command=self._pick_out_dir).pack(side="left")
+        ttk.Label(save_row, text="(비우면 프로그램 폴더 아래 뉴스/뉴스_PDF)",
+                  foreground="gray40").pack(side="left", padx=(6, 0))
+
+        ttk.Checkbutton(self.crawl_frame,
+                        text="파일명을 오늘 날짜로 저장 (기간 수집 시 엑셀은 한 파일로 합쳐짐)",
+                        variable=self.name_today_var).pack(anchor="w", padx=4)
+
         press_header = ttk.Frame(self.crawl_frame)
         press_header.pack(fill="x", padx=4, pady=(6, 0))
         ttk.Label(press_header, text="신문사 선택 (지면 뉴스 제공 언론사 전체)").pack(side="left")
@@ -1197,16 +1503,66 @@ class PdfGuiApp:
         row = ttk.Frame(self.pdf_opt_frame)
         row.pack(fill="x", padx=4, pady=(4, 0))
         ttk.Label(row, text="신문사당 본문 기사 수:").pack(side="left")
-        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pdf_top_var, width=5).pack(side="left", padx=(4, 0))
+        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pdf_top_var, width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(row, text="저장 방식:").pack(side="left")
+        ttk.Radiobutton(row, text="하나의 PDF로 묶음", variable=self.pdf_split_var,
+                        value=False).pack(side="left", padx=(4, 0))
+        ttk.Radiobutton(row, text="기사별 개별 PDF", variable=self.pdf_split_var,
+                        value=True).pack(side="left", padx=(4, 0))
+
+        font_row = ttk.Frame(self.pdf_opt_frame)
+        font_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(font_row, text="글꼴:").pack(side="left")
+        font_names = list(available_pdf_fonts().keys())
+        self.font_combo = ttk.Combobox(font_row, textvariable=self.pdf_font_var,
+                                       values=font_names, width=14, state="readonly")
+        if not self.pdf_font_var.get() and font_names and not self.pdf_font_custom:
+            self.pdf_font_var.set(font_names[0])
+        self.font_combo.pack(side="left", padx=(4, 4))
+        # 목록에서 고르면 직접 선택했던 ttf는 해제
+        self.font_combo.bind("<<ComboboxSelected>>", lambda e: self._clear_custom_font())
+        ttk.Button(font_row, text="ttf 직접 선택...", command=self._pick_font_file).pack(side="left")
+        self.font_custom_label = ttk.Label(font_row, foreground="gray40")
+        self.font_custom_label.pack(side="left", padx=(4, 0))
+        self._update_font_custom_label()
+        ttk.Label(font_row, text="본문 크기(pt):").pack(side="left", padx=(12, 0))
+        ttk.Spinbox(font_row, from_=8, to=18, textvariable=self.pdf_font_size_var,
+                    width=4).pack(side="left", padx=(4, 0))
         pdf_help = (
             "· 각 신문사 '많이 본 뉴스' 랭킹에서 상위 몇 건까지 본문을 PDF에 담을지 정합니다.\n"
             "   (20 = TOP20 전체 / 엑셀의 랭킹 시트에는 값과 무관하게 항상 TOP20 전체가 들어감)\n"
+            "· 저장 방식 — 묶음: 날짜별 PDF 1개 / 기사별: '기사별_날짜_시각' 폴더에 기사마다 PDF 1개씩\n"
             "· 요청 수 = 신문사 수 × 기사 수라서 값을 줄이면 수집 시간이 크게 짧아집니다.\n"
             "   예) 8곳 × 20건 = 160건(약 4분) / 8곳 × 5건 = 40건(약 1분) / 30곳 × 20건 = 600건(약 20분)\n"
             "· 본문 요청 딜레이: 언론사 수에 따라 자동 조절(8곳 이하 약 1.3초, 많을수록 1.5~2.3초 무작위)"
         )
         ttk.Label(self.pdf_opt_frame, text=pdf_help, foreground="gray25",
                   justify="left").pack(anchor="w", padx=8, pady=(2, 6))
+
+        # --- 시스템 등록(Windows 전용) ---
+        self.sys_frame = ttk.LabelFrame(self.root, text="시스템 등록 (Windows)")
+        self.sys_frame.pack(fill="x", **pad)
+
+        su_row = ttk.Frame(self.sys_frame)
+        su_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(su_row, text="시작프로그램(로그인 시 GUI 자동 실행):").pack(side="left")
+        self.startup_status = ttk.Label(su_row, text="-", foreground="gray40")
+        self.startup_status.pack(side="left", padx=(4, 8))
+        self.startup_reg_btn = ttk.Button(su_row, text="등록", width=6, command=self._startup_register)
+        self.startup_reg_btn.pack(side="left")
+        self.startup_unreg_btn = ttk.Button(su_row, text="해제", width=6, command=self._startup_unregister)
+        self.startup_unreg_btn.pack(side="left", padx=(4, 0))
+
+        sc_row = ttk.Frame(self.sys_frame)
+        sc_row.pack(fill="x", padx=4, pady=(2, 4))
+        ttk.Label(sc_row, text="매일 자동 수집(작업 스케줄러, 현재 화면 설정 사용):").pack(side="left")
+        ttk.Entry(sc_row, textvariable=self.sched_time_var, width=6).pack(side="left", padx=(4, 0))
+        self.sched_status = ttk.Label(sc_row, text="-", foreground="gray40")
+        self.sched_status.pack(side="left", padx=(4, 8))
+        self.sched_reg_btn = ttk.Button(sc_row, text="등록", width=6, command=self._scheduler_register)
+        self.sched_reg_btn.pack(side="left")
+        self.sched_unreg_btn = ttk.Button(sc_row, text="해제", width=6, command=self._scheduler_unregister)
+        self.sched_unreg_btn.pack(side="left", padx=(4, 0))
 
         # --- 실행/로그 ---
         btn_frame = ttk.Frame(self.root)
@@ -1218,42 +1574,159 @@ class PdfGuiApp:
         )
         self.open_folder_button.pack(side="left", padx=(6, 0))
 
+        # 진행 상황 상태줄: \r로 갱신되는 세부 진행(페이지/기사 단위)을 실시간 표시
+        status_row = ttk.Frame(self.root)
+        status_row.pack(fill="x", padx=8)
+        ttk.Label(status_row, text="진행:").pack(side="left")
+        ttk.Label(status_row, textvariable=self.status_var, foreground="blue",
+                  anchor="w").pack(side="left", fill="x", expand=True, padx=(4, 0))
+
         self.log_text = scrolledtext.ScrolledText(self.root, width=84, height=14, state="disabled")
         self.log_text.pack(fill="both", expand=True, **pad)
 
         self._on_mode_change()
+        self._refresh_system_status()
 
     def _on_mode_change(self):
         mode = self.output_mode.get()
         self.crawl_frame.pack_forget()
         self.pdf_opt_frame.pack_forget()
-        # 로그 영역 위로 순서 유지를 위해 실행 버튼 프레임 앞에 배치
-        self.crawl_frame.pack(fill="x", padx=8, pady=4, before=self.run_button.master)
+        # 시스템 등록 프레임 위로 순서 유지를 위해 그 앞에 배치
+        self.crawl_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
         if mode in ("excel_pdf", "pdf_only"):
-            self.pdf_opt_frame.pack(fill="x", padx=8, pady=4, before=self.run_button.master)
+            self.pdf_opt_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
 
     def _set_all_oids(self, value: bool):
         for var in self.oid_vars.values():
             var.set(value)
 
+    def _pick_out_dir(self):
+        path = filedialog.askdirectory(title="저장 폴더 선택")
+        if path:
+            self.out_dir_var.set(os.path.normpath(path))
+
+    def _pick_font_file(self):
+        path = filedialog.askopenfilename(
+            title="PDF 글꼴(ttf) 선택", filetypes=[("TrueType 폰트", "*.ttf"), ("모든 파일", "*.*")]
+        )
+        if path:
+            self.pdf_font_custom = path
+            self._update_font_custom_label()
+
+    def _clear_custom_font(self):
+        self.pdf_font_custom = ""
+        self._update_font_custom_label()
+
+    def _update_font_custom_label(self):
+        if self.pdf_font_custom:
+            self.font_custom_label.config(text=f"직접 선택: {os.path.basename(self.pdf_font_custom)}")
+        else:
+            self.font_custom_label.config(text="")
+
+    # ---------- 시스템 등록(Windows) ----------
+    def _refresh_system_status(self):
+        if sys.platform != "win32":
+            for w in (self.startup_reg_btn, self.startup_unreg_btn,
+                      self.sched_reg_btn, self.sched_unreg_btn):
+                w.configure(state="disabled")
+            self.startup_status.config(text="Windows 전용")
+            self.sched_status.config(text="Windows 전용")
+            return
+        try:
+            self.startup_status.config(text="등록됨" if startup_is_registered() else "안 됨")
+        except Exception:
+            self.startup_status.config(text="확인 실패")
+        try:
+            self.sched_status.config(text="등록됨" if scheduler_is_registered() else "안 됨")
+        except Exception:
+            self.sched_status.config(text="확인 실패")
+
+    def _startup_register(self):
+        try:
+            startup_register()
+            self._log("[시스템] 시작프로그램 등록 완료 — 로그인하면 GUI가 자동 실행됩니다.")
+        except Exception as e:
+            messagebox.showerror("오류", f"시작프로그램 등록 실패: {e}")
+        self._refresh_system_status()
+
+    def _startup_unregister(self):
+        try:
+            startup_unregister()
+            self._log("[시스템] 시작프로그램 등록을 해제했습니다.")
+        except Exception as e:
+            messagebox.showerror("오류", f"시작프로그램 해제 실패: {e}")
+        self._refresh_system_status()
+
+    def _build_schedule_args(self) -> str:
+        # 현재 화면 설정을 스케줄 실행 인자로 변환(날짜는 실행 시점의 '오늘')
+        oids = [oid for oid, var in self.oid_vars.items() if var.get()]
+        args = ["--today", "--oids", *oids]
+        out_dir = self.out_dir_var.get().strip()
+        if out_dir:
+            args += ["--out-dir", f'"{out_dir}"']
+        if self.name_today_var.get():
+            args.append("--name-today")
+        if self.output_mode.get() in ("excel_pdf", "pdf_only"):
+            args += ["--pdf", "--pdf-top", str(self.pdf_top_var.get()),
+                     "--pdf-font-size", str(self.pdf_font_size_var.get())]
+            if self.pdf_split_var.get():
+                args.append("--pdf-split")
+            if self.pdf_font_custom:
+                args += ["--pdf-font", f'"{self.pdf_font_custom}"']
+        return " ".join(args)
+
+    def _scheduler_register(self):
+        t = self.sched_time_var.get().strip()
+        if not re.fullmatch(r"\d{2}:\d{2}", t):
+            messagebox.showerror("오류", "시간 형식은 HH:MM 입니다. 예) 07:00")
+            return
+        try:
+            extra = self._build_schedule_args()
+            scheduler_register(t, extra)
+            self._save_settings()
+            self._log(f"[시스템] 스케줄러 등록 완료 — 매일 {t}에 자동 수집 (인자: {extra})")
+        except Exception as e:
+            messagebox.showerror("오류", f"스케줄러 등록 실패: {e}")
+        self._refresh_system_status()
+
+    def _scheduler_unregister(self):
+        try:
+            scheduler_unregister()
+            self._log("[시스템] 스케줄러 등록을 해제했습니다.")
+        except Exception as e:
+            messagebox.showerror("오류", f"스케줄러 해제 실패: {e}")
+        self._refresh_system_status()
+
     def _open_result_folder(self):
         if self.last_out_dir and os.path.isdir(self.last_out_dir):
-            os.startfile(os.path.abspath(self.last_out_dir))
+            open_folder(os.path.abspath(self.last_out_dir))
 
     # ---------- 로그 ----------
     def _log(self, msg: str):
-        self.log_queue.put(msg)
+        self.log_queue.put(("line", msg))
+
+    def _set_status(self, msg: str):
+        self.log_queue.put(("status", msg))
 
     def _poll_log_queue(self):
+        lines: list = []
+        last_status = None
         while True:
             try:
-                msg = self.log_queue.get_nowait()
+                kind, msg = self.log_queue.get_nowait()
             except queue.Empty:
                 break
+            if kind == "status":
+                last_status = msg  # 같은 폴링 주기에 여러 개 오면 마지막 것만 표시
+            else:
+                lines.append(msg)
+        if lines:
             self.log_text.configure(state="normal")
-            self.log_text.insert("end", msg + "\n")
+            self.log_text.insert("end", "\n".join(lines) + "\n")
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
+        if last_status is not None:
+            self.status_var.set(last_status)
         self.root.after(150, self._poll_log_queue)
 
     # ---------- 실행 ----------
@@ -1294,20 +1767,35 @@ class PdfGuiApp:
         oids = [oid for oid, var in self.oid_vars.items() if var.get()]
         session = build_session(retries=DEFAULT_RETRIES, backoff=DEFAULT_BACKOFF)
         today = get_today_str()
+        t0 = time.time()
         # 출력 파일명에 붙는 실행 시각(HHMM) — 수집 시작 버튼을 누를 때마다 새 파일 생성
         run_stamp = datetime.now().strftime("%H%M")
 
+        set_output_base(self.out_dir_var.get())
+        file_label = today if self.name_today_var.get() else ""
+        if file_label and len(dates) > 1:
+            self._log("[정보] 오늘 날짜 파일명 옵션: 기간 수집 시 엑셀은 한 파일로 병합되고, "
+                      "묶음 PDF는 첫 날짜만 생성됩니다.")
+        pdf_font_files = None
+        if make_pdf:
+            pdf_font_files = resolve_pdf_font(self.pdf_font_var.get(), self.pdf_font_custom)
+
+        pdf_mode_txt = ""
+        if make_pdf:
+            pdf_mode_txt = ", PDF " + ("기사별" if self.pdf_split_var.get() else "묶음")
         self._log(f"[정보] 수집 시작: 날짜 {len(dates)}개 / 신문사 {len(oids)}곳 "
-                  f"(Excel {'O' if make_excel else 'X'}, PDF {'O' if make_pdf else 'X'})")
+                  f"(Excel {'O' if make_excel else 'X'}{pdf_mode_txt})")
 
         for d_idx, date in enumerate(dates, 1):
             self._log(f"===== [{d_idx}/{len(dates)}] {date} =====")
 
             if make_excel:
+                self._set_status(f"[{d_idx}/{len(dates)}] {date} | 지면기사 목록 수집 시작...")
                 articles, per_press = collect_paper_articles(
                     session, date, oids, DEFAULT_MAX_PAGE, DEFAULT_TIMEOUT, DEFAULT_DELAY,
                     d_idx=d_idx, d_total=len(dates),
                 )
+                self._log(f"[목록] 지면기사 {len(articles)}건 수집:")
                 for press, cnt in per_press.items():
                     self._log(f"  - {press}: {cnt}개")
 
@@ -1316,15 +1804,18 @@ class PdfGuiApp:
                 session, date, oids, DEFAULT_TIMEOUT, DEFAULT_DELAY,
                 d_idx=d_idx, d_total=len(dates),
             )
+            self._log(f"[랭킹] {len(rankings)}건 수집 완료")
 
             if make_excel:
                 office_top = None
                 if date == today:
+                    self._set_status(f"[{d_idx}/{len(dates)}] {date} | 언론사별 많이 본 뉴스 수집 중...")
                     office_top = crawl_office_top_articles(session, DEFAULT_TIMEOUT) or None
+                self._set_status(f"[{d_idx}/{len(dates)}] {date} | 엑셀 저장 중...")
                 result = save_articles_to_excel(
                     articles, date_str=date, link_on_title=False,
                     rankings=rankings, office_top=office_top,
-                    run_stamp=run_stamp,
+                    run_stamp=run_stamp, file_label=file_label,
                 )
                 if result:
                     filename, total = result
@@ -1336,18 +1827,28 @@ class PdfGuiApp:
             if make_pdf:
                 out_path = make_top_pdf(
                     session, date, rankings, self.pdf_top_var.get(), DEFAULT_TIMEOUT,
-                    run_stamp=run_stamp,
+                    run_stamp=run_stamp, split=self.pdf_split_var.get(),
+                    label=file_label, pdf_font_size=self.pdf_font_size_var.get(),
+                    pdf_font_files=pdf_font_files,
                 )
                 if out_path:
-                    self.last_out_dir = os.path.dirname(out_path)
+                    # 기사별 모드는 폴더, 묶음 모드는 파일 경로를 돌려줌
+                    self.last_out_dir = out_path if os.path.isdir(out_path) else os.path.dirname(out_path)
 
-        self._log(f"[완료] 전체 완료: 날짜 {len(dates)}개 처리")
+        elapsed = time.time() - t0
+        self._log(f"[완료] 전체 완료: 날짜 {len(dates)}개 처리 (총 {elapsed:.0f}초)")
+        self._set_status(f"완료 (총 {elapsed:.0f}초)")
         if self.last_out_dir:
             self.root.after(0, lambda: self.open_folder_button.configure(state="normal"))
         self.root.after(0, lambda: messagebox.showinfo("완료", "작업이 완료되었습니다."))
 
 
 def run_gui():
+    if tk is None:
+        print("[오류] tkinter를 사용할 수 없어 GUI를 열 수 없습니다.")
+        print("       (Linux: sudo apt install python3-tk 설치 후 재시도)")
+        print("       콘솔 모드는 인자와 함께 실행하세요. 예) python main.py --cli")
+        sys.exit(1)
     root = tk.Tk()
     PdfGuiApp(root)
     root.mainloop()
