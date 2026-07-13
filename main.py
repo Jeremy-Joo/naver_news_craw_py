@@ -196,11 +196,20 @@ def is_frozen() -> bool:
 
 
 def app_base_dir() -> str:
-    """설정/데이터 파일의 기준 폴더.
-    onefile exe에서는 __file__이 실행마다 새로 풀리는 임시 폴더를 가리켜
-    (종료 시 삭제됨 → 설정이 기억 안 되는 원인) exe 위치를 대신 쓴다."""
-    if is_frozen():
+    """설정/데이터 파일(gui_settings.json, dates.txt)의 기준 폴더 = 원본 exe가 있는 폴더.
+    onefile exe는 실행마다 임시 폴더에 풀리는데 __file__·sys.executable 모두 그 임시 폴더를
+    가리켜(종료 시 삭제 → 설정이 안 남던 원인), 도구별로 '진짜 exe 위치'를 찾아야 한다.
+    - Nuitka onefile : 환경변수 NUITKA_ONEFILE_DIRECTORY 가 원본 exe 폴더
+    - PyInstaller    : sys.frozen=True 이고 sys.executable 이 원본 exe
+    - 그 외 frozen   : sys.argv[0] (실행된 exe 경로)
+    - 스크립트 실행  : 이 파일(__file__) 위치"""
+    nuitka_dir = os.environ.get("NUITKA_ONEFILE_DIRECTORY")
+    if nuitka_dir and os.path.isdir(nuitka_dir):
+        return nuitka_dir
+    if getattr(sys, "frozen", False):  # PyInstaller
         return os.path.dirname(os.path.abspath(sys.executable))
+    if is_frozen():  # Nuitka standalone(폴더형) 등
+        return os.path.dirname(os.path.abspath(sys.argv[0]))
     return os.path.dirname(os.path.abspath(__file__))
 
 
