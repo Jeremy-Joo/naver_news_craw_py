@@ -1589,10 +1589,10 @@ class PdfGuiApp:
         if saved_oids is None:
             saved_oids = DEFAULT_OIDS
 
-        # 작업(task): collect=뉴스 수집 / search=키워드 검색
-        # 예전 설정(output_mode: excel/excel_pdf/pdf_only/keyword)에서 마이그레이션
+        # 작업(task): collect=뉴스 수집 / collect_kw=수집+키워드 분류 / search=키워드 검색
+        # 예전 설정에서 마이그레이션(output_mode, 또는 collect+collect_keyword 체크)
         task, out_excel, out_pdf = self._migrate_task(settings)
-        self.task_mode = tk.StringVar(value=settings.get("task_mode", task))
+        self.task_mode = tk.StringVar(value=task)
         self.out_excel_var = tk.BooleanVar(value=settings.get("out_excel", out_excel))
         self.out_pdf_var = tk.BooleanVar(value=settings.get("out_pdf", out_pdf))
 
@@ -1610,8 +1610,6 @@ class PdfGuiApp:
         self.sched_time_var = tk.StringVar(value=settings.get("sched_time", "07:00"))
         self.keyword_var = tk.StringVar(value=settings.get("keyword", ""))
         self.keyword_pdf_var = tk.BooleanVar(value=settings.get("keyword_pdf", False))
-        # 수집 모드에서 '이번 수집분도 키워드로 추리기'
-        self.collect_kw_var = tk.BooleanVar(value=settings.get("collect_keyword", False))
         self.status_var = tk.StringVar(value="대기 중")
         self.oid_vars: dict[str, tk.BooleanVar] = {}
         self._saved_oids = saved_oids
@@ -1622,7 +1620,15 @@ class PdfGuiApp:
 
     @staticmethod
     def _migrate_task(settings: dict) -> Tuple[str, bool, bool]:
-        # 예전 output_mode → (task, out_excel, out_pdf) 기본값
+        # 현재 설정(task_mode) 우선, 없으면 예전 output_mode → (task, out_excel, out_pdf)
+        out_excel = settings.get("out_excel", True)
+        out_pdf = settings.get("out_pdf", False)
+        task = settings.get("task_mode")
+        if task in ("collect", "collect_kw", "search"):
+            # 예전 'collect + collect_keyword 체크' → collect_kw 모드로 승격
+            if task == "collect" and settings.get("collect_keyword"):
+                task = "collect_kw"
+            return task, out_excel, out_pdf
         old = settings.get("output_mode")
         mapping = {
             "excel": ("collect", True, False),
@@ -1665,7 +1671,6 @@ class PdfGuiApp:
             "sched_time": self.sched_time_var.get().strip(),
             "keyword": self.keyword_var.get().strip(),
             "keyword_pdf": self.keyword_pdf_var.get(),
-            "collect_keyword": self.collect_kw_var.get(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -1681,31 +1686,36 @@ class PdfGuiApp:
     def _build_widgets(self):
         pad = {"padx": 8, "pady": 4}
 
-        # === 1) 작업 선택 (라디오) ===
+        # === 1) 작업 선택 (라디오 3개) ===
         task_frame = ttk.LabelFrame(self.root, text="작업 선택")
         task_frame.pack(fill="x", **pad)
         ttk.Radiobutton(task_frame, text="뉴스 수집 (네이버에서 새로 가져오기)",
                         variable=self.task_mode, value="collect",
                         command=self._on_mode_change).pack(anchor="w")
+        ttk.Radiobutton(task_frame, text="뉴스 수집 + 키워드 분류 (수집하면서 키워드 기사를 따로 분류)",
+                        variable=self.task_mode, value="collect_kw",
+                        command=self._on_mode_change).pack(anchor="w")
         ttk.Radiobutton(task_frame, text="키워드 검색 (이미 저장된 수집 결과에서 찾기)",
                         variable=self.task_mode, value="search",
                         command=self._on_mode_change).pack(anchor="w")
 
-        # === 2) 출력 형식 (수집 모드 전용, 체크박스) ===
+        # === 2) 출력 형식 (수집/수집+분류 모드, 체크박스) ===
         self.format_frame = ttk.LabelFrame(self.root, text="출력 형식 (원하는 것 체크)")
         fr = ttk.Frame(self.format_frame)
-        fr.pack(fill="x", padx=4, pady=(4, 0))
+        fr.pack(fill="x", padx=4, pady=4)
         ttk.Checkbutton(fr, text="Excel (지면기사 정리)", variable=self.out_excel_var,
                         command=self._on_mode_change).pack(side="left")
         ttk.Checkbutton(fr, text="PDF (TOP 랭킹 본문)", variable=self.out_pdf_var,
                         command=self._on_mode_change).pack(side="left", padx=(12, 0))
-        kwc = ttk.Frame(self.format_frame)
-        kwc.pack(fill="x", padx=4, pady=(2, 4))
-        ttk.Checkbutton(kwc, text="이번 수집분에서 키워드로도 추리기:", variable=self.collect_kw_var,
-                        command=self._on_mode_change).pack(side="left")
-        ttk.Entry(kwc, textvariable=self.keyword_var, width=20).pack(side="left", padx=(4, 0))
-        ttk.Label(kwc, text="(선택한 신문사·기간의 이번 수집 결과에서 제목 검색 → 별도 엑셀)",
-                  foreground="gray40").pack(side="left", padx=(6, 0))
+
+        # === 2-b) 수집+키워드 분류 모드의 키워드 입력 ===
+        self.collect_kw_frame = ttk.LabelFrame(self.root, text="키워드 분류")
+        ckr = ttk.Frame(self.collect_kw_frame)
+        ckr.pack(fill="x", padx=4, pady=4)
+        ttk.Label(ckr, text="분류 키워드:").pack(side="left")
+        ttk.Entry(ckr, textvariable=self.keyword_var, width=20).pack(side="left", padx=(4, 6))
+        ttk.Label(ckr, text="이번에 수집한 기사 중 제목에 이 키워드가 든 것만 별도 엑셀(뉴스\\검색\\)로 저장",
+                  foreground="gray40").pack(side="left")
 
         # --- 수집 옵션(모든 모드 공용) ---
         self.crawl_frame = ttk.LabelFrame(self.root, text="수집 옵션")
@@ -1853,18 +1863,22 @@ class PdfGuiApp:
 
     def _on_mode_change(self):
         task = self.task_mode.get()
-        for fr in (self.format_frame, self.crawl_frame, self.pdf_opt_frame, self.keyword_frame):
+        for fr in (self.format_frame, self.collect_kw_frame, self.crawl_frame,
+                   self.pdf_opt_frame, self.keyword_frame):
             fr.pack_forget()
 
+        collecting = task in ("collect", "collect_kw")
         # 작업별 프레임 배치 (시스템 등록 프레임 앞에)
-        if task == "collect":
+        if collecting:
             self.format_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
+        if task == "collect_kw":
+            self.collect_kw_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
         self.crawl_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
         if task == "search":
             self.keyword_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
 
         # PDF 옵션은 PDF가 실제로 만들어질 때만 노출
-        show_pdf = ((task == "collect" and self.out_pdf_var.get())
+        show_pdf = ((collecting and self.out_pdf_var.get())
                     or (task == "search" and self.keyword_pdf_var.get()))
         if show_pdf:
             self.pdf_opt_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
@@ -2031,12 +2045,12 @@ class PdfGuiApp:
             except ValueError as e:
                 messagebox.showerror("오류", f"날짜 형식 오류: {e}")
                 return
-        else:  # collect
-            if not (self.out_excel_var.get() or self.out_pdf_var.get() or self.collect_kw_var.get()):
-                messagebox.showerror("오류", "출력 형식을 하나 이상 선택하세요 (Excel/PDF/키워드).")
+        else:  # collect / collect_kw
+            if not (self.out_excel_var.get() or self.out_pdf_var.get()):
+                messagebox.showerror("오류", "출력 형식(Excel/PDF)을 하나 이상 선택하세요.")
                 return
-            if self.collect_kw_var.get() and not self.keyword_var.get().strip():
-                messagebox.showerror("오류", "키워드 추리기를 켰으면 키워드를 입력하세요.")
+            if task == "collect_kw" and not self.keyword_var.get().strip():
+                messagebox.showerror("오류", "분류 키워드를 입력하세요.")
                 return
             try:
                 dates = parse_date_or_range_line(self.date_var.get().strip() or get_today_str())
@@ -2107,9 +2121,9 @@ class PdfGuiApp:
     def _job_crawl(self, dates: list):
         make_excel = self.out_excel_var.get()
         make_pdf = self.out_pdf_var.get()
-        do_kw = self.collect_kw_var.get()
+        do_kw = self.task_mode.get() == "collect_kw"  # 수집+키워드 분류 모드
         keyword = self.keyword_var.get().strip()
-        # 키워드 필터는 지면기사 제목을 대상으로 하므로 그때도 목록 수집이 필요
+        # 키워드 분류는 지면기사 제목을 대상으로 하므로 그때도 목록 수집이 필요
         need_paper = make_excel or do_kw
 
         oids = [oid for oid, var in self.oid_vars.items() if var.get()]
