@@ -129,12 +129,33 @@ def find_korean_font() -> Tuple[str, str]:
 
 DEFAULT_PDF_FONT_SIZE = 11  # PDF 본문 글자 크기(pt). 제목은 +3, 메타정보는 -2로 비례
 
+# 시스템 폰트 폴더(글꼴 목록 및 '직접 선택' 대화상자 시작 위치)
+def system_fonts_dir() -> str:
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    if sys.platform == "darwin":
+        return "/System/Library/Fonts"
+    return "/usr/share/fonts"
+
+
+_WF = system_fonts_dir()  # Windows Fonts 폴더 기준 경로 조립용
+
 # PDF 글꼴 선택 목록: 표시명 → (일반체, 굵은체 또는 None). 존재하는 것만 GUI에 노출.
-# fpdf2는 TrueType(.ttf)만 지원하므로 CFF 기반 OTF/TTC는 제외.
+# 굵은체가 None이면 제목/굵은 부분도 일반체로 대체. 모두 fpdf2에서 로드 확인된 폰트.
 PDF_FONT_CHOICES = {
-    "맑은 고딕": (r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\malgunbd.ttf"),
-    "나눔고딕": (r"C:\Windows\Fonts\NanumGothic.ttf", r"C:\Windows\Fonts\NanumGothicBold.ttf"),
-    "나눔바른고딕": (r"C:\Windows\Fonts\NanumBarunGothic.ttf", r"C:\Windows\Fonts\NanumBarunGothicBold.ttf"),
+    "맑은 고딕": (os.path.join(_WF, "malgun.ttf"), os.path.join(_WF, "malgunbd.ttf")),
+    "나눔고딕": (os.path.join(_WF, "NanumGothic.ttf"), os.path.join(_WF, "NanumGothicBold.ttf")),
+    "나눔고딕 라이트": (os.path.join(_WF, "NanumGothicLight.ttf"), os.path.join(_WF, "NanumGothic.ttf")),
+    "나눔명조": (os.path.join(_WF, "NanumMyeongjo.ttf"), os.path.join(_WF, "NanumMyeongjoBold.ttf")),
+    "나눔손글씨 펜": (os.path.join(_WF, "NanumPenScript-Regular.ttf"), None),
+    "KoPub 돋움": (os.path.join(_WF, "KoPubDotumMedium.ttf"), os.path.join(_WF, "KoPubDotumBold.ttf")),
+    "KoPub 바탕": (os.path.join(_WF, "KoPubBatangMedium.ttf"), os.path.join(_WF, "KoPubBatangBold.ttf")),
+    "본고딕(Noto)": (os.path.join(_WF, "NotoSansKR-Regular.ttf"), os.path.join(_WF, "NotoSansKR-Bold.ttf")),
+    "굴림": (os.path.join(_WF, "gulim.ttc"), None),
+    "바탕": (os.path.join(_WF, "batang.ttc"), None),
+    "은 바탕": (os.path.join(_WF, "UnBatang.ttf"), None),
+    "은 돋움": (os.path.join(_WF, "UnDotum.ttf"), None),
+    # macOS / Linux
     "AppleGothic": ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", None),
     "나눔고딕(Linux)": ("/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
                      "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf"),
@@ -1178,8 +1199,164 @@ def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
     return out_path
 
 # ========================================
+# 키워드 추출: 저장된 수집 엑셀에서 제목에 키워드가 포함된 기사 추리기
+# ========================================
+_SEARCH_SKIP_DIRS = {".git", "__pycache__", "build", "build_basic",
+                     "dist", "dist_basic", "dist_nuitka", "뉴스_PDF", "node_modules"}
+
+
+def find_saved_excels(date_filter: Optional[List[str]] = None) -> List[Tuple[str, str]]:
+    """저장 폴더에서 수집 엑셀 목록을 찾는다. 반환: [(수집날짜, 경로)] 날짜순.
+    기준 폴더(OUTPUT_BASE_DIR, 비었으면 현재 폴더) 전체를 훑되 빌드/캐시 폴더는 제외."""
+    base = OUTPUT_BASE_DIR or "."
+    out: List[Tuple[str, str]] = []
+    for dirpath, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in _SEARCH_SKIP_DIRS]
+        for f in files:
+            m = re.match(r"naver_news_all_(\d{8}).*\.xlsx$", f)
+            if not m:
+                continue
+            if date_filter and m.group(1) not in date_filter:
+                continue
+            out.append((m.group(1), os.path.join(dirpath, f)))
+    out.sort()
+    return out
+
+
+def search_saved_articles(keyword: str, date_filter: Optional[List[str]] = None,
+                          presses: Optional[set] = None,
+                          progress_width: int = 120) -> Tuple[List[Dict], int]:
+    """저장된 엑셀들의 기사 제목에서 키워드(대소문자 무시)를 찾는다.
+    반환: (매칭 기사 목록[date/press/title/url], 검색한 파일 수). URL 중복 제거."""
+    kw = keyword.lower()
+    files = find_saved_excels(date_filter)
+    seen = set()
+    matches: List[Dict] = []
+    for i, (date, path) in enumerate(files, 1):
+        progress_line(f"검색 [{i}/{len(files)}] {os.path.basename(path)} | 일치 {len(matches)}건",
+                      width=progress_width)
+        for art in load_existing_articles(path):
+            if kw not in art["title"].lower():
+                continue
+            if presses and art["press"] not in presses:
+                continue
+            if art["url"] in seen:
+                continue
+            seen.add(art["url"])
+            matches.append({"date": date, **art})
+    progress_done(f"검색 완료: 파일 {len(files)}개에서 {len(matches)}건 일치", width=progress_width)
+    return matches, len(files)
+
+
+def save_search_excel(keyword: str, matches: List[Dict], run_stamp: str = "") -> str:
+    out_dir = os.path.join(excel_root(), "검색")
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = f"_{run_stamp}" if run_stamp else ""
+    path = os.path.join(
+        out_dir, f"검색_{sanitize_filename(keyword, 20)}_{get_today_str()}{stamp}.xlsx")
+    df = pd.DataFrame(matches)[["date", "press", "title", "url"]]
+    df.insert(0, "no", range(1, len(df) + 1))
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="검색결과", index=False)
+        ws = writer.book["검색결과"]
+        apply_hyperlinks(ws, link_on_title=True)
+        autofit_worksheet_columns(ws)
+        apply_table_ui(ws)
+    return path
+
+
+def make_search_pdf(session, keyword: str, items: List[Dict], timeout: int,
+                    run_stamp: str = "", split: bool = False,
+                    pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
+                    pdf_font_files: Optional[Tuple[str, str]] = None,
+                    progress_width: int = 120) -> Optional[str]:
+    """키워드로 추려낸 기사들의 본문을 받아 PDF 생성(묶음 또는 기사별)."""
+    label = f"검색_{sanitize_filename(keyword, 20)}_{get_today_str()}"
+    stamp = f"_{run_stamp}" if run_stamp else ""
+    n_press = len({it["press"] for it in items}) or 1
+    total = len(items)
+    print(f"[정보] PDF 본문 수집 대상: {total}건 (언론사 {n_press}곳, 딜레이 자동) → "
+          f"{'기사별 개별 PDF' if split else '단일 PDF 묶음'}")
+
+    articles: List[Dict] = []
+    failures: List[Dict] = []
+    for i, it in enumerate(items, 1):
+        progress_line(f"검색 본문 [{i}/{total}] {it['press']}: {(it.get('title') or '')[:28]}",
+                      width=progress_width)
+        article, err = fetch_article_body(session, it["url"], timeout)
+        if article:
+            articles.append(article)
+        else:
+            failures.append({"url": it["url"], "reason": err})
+            progress_clear(progress_width)
+            print(f"[경고] 본문 실패 [{i}/{total}] {it['press']}: {err}")
+        if i < total:
+            time.sleep(pick_body_delay(n_press))
+    progress_done(f"본문 수집 완료: 성공 {len(articles)}건 / 실패 {len(failures)}건",
+                  width=progress_width)
+
+    if not articles:
+        print("[경고] 본문 수집에 성공한 기사가 없어 PDF를 만들지 않습니다.")
+        return None
+
+    base_dir = os.path.join(pdf_root(), "검색")
+    if split:
+        out_dir = os.path.join(base_dir, f"{label}{stamp}")
+        os.makedirs(out_dir, exist_ok=True)
+        for idx, art in enumerate(articles, 1):
+            progress_line(f"PDF 생성 [{idx}/{len(articles)}] {art['title'][:30]}", width=progress_width)
+            fname = (f"{idx:03d}_{sanitize_filename(art['press'], 12)}_"
+                     f"{sanitize_filename(art['title'], 30)}.pdf")
+            build_pdf([art], [], os.path.join(out_dir, fname),
+                      font_size=pdf_font_size, font_files=pdf_font_files)
+        progress_done()
+        if failures:
+            with open(os.path.join(out_dir, "수집실패목록.txt"), "w", encoding="utf-8") as f:
+                for fail in failures:
+                    f.write(f"{fail['url']} : {fail['reason']}\n")
+        print(f"[저장] 기사별 PDF 저장 완료: {out_dir} (기사 {len(articles)}건, 실패 {len(failures)}건)")
+        return out_dir
+
+    os.makedirs(base_dir, exist_ok=True)
+    out_path = os.path.join(base_dir, f"{label}{stamp}.pdf")
+    build_pdf(articles, failures, out_path, font_size=pdf_font_size, font_files=pdf_font_files)
+    print(f"[저장] PDF 저장 완료: {out_path} (기사 {len(articles)}건, 실패 {len(failures)}건)")
+    return out_path
+
+# ========================================
 # 콘솔(CLI) 모드
 # ========================================
+def run_search_mode(args):
+    """--search: 저장된 수집 엑셀에서 키워드 추출 (크롤링 없음, --pdf 시 본문만 요청)"""
+    keyword = args.search.strip()
+    date_filter = parse_range_string(args.date_range) if args.date_range else None
+    presses = {OID_TO_NAME.get(o, o) for o in args.oids} if args.oids else None
+    run_stamp = datetime.now().strftime("%H%M")
+
+    print("========================================")
+    print(f"키워드 추출: '{keyword}'")
+    print(f"- 검색 위치: {OUTPUT_BASE_DIR or os.getcwd()}")
+    print(f"- 파일 날짜: {date_filter[0]} ~ {date_filter[-1]}" if date_filter else "- 파일 날짜: 전체")
+    print(f"- 언론사 필터: {sorted(presses)}" if presses else "- 언론사 필터: 전체")
+    print("========================================\n")
+
+    matches, n_files = search_saved_articles(keyword, date_filter, presses,
+                                             progress_width=args.progress_width)
+    if not matches:
+        print("[결과] 일치하는 기사가 없습니다.")
+        return
+
+    path = save_search_excel(keyword, matches, run_stamp=run_stamp)
+    print(f"[저장] 검색 결과 엑셀: {path} ({len(matches)}건)")
+
+    if args.pdf:
+        session = build_session(retries=args.retries, backoff=args.backoff)
+        pdf_font_files = resolve_pdf_font(custom_path=args.pdf_font)
+        make_search_pdf(session, keyword, matches, args.timeout, run_stamp=run_stamp,
+                        split=args.pdf_split, pdf_font_size=args.pdf_font_size,
+                        pdf_font_files=pdf_font_files, progress_width=args.progress_width)
+
+
 def main():
     # 콘솔 없이 실행(pythonw/스케줄러)되면 stdout이 None이라 진행률 출력에서 죽음 → 무시로 대체
     if sys.stdout is None:
@@ -1208,14 +1385,18 @@ def main():
                         help="엑셀/PDF 저장 기준 폴더 (기본: 현재 폴더 아래 뉴스/뉴스_PDF)")
     parser.add_argument("--name-today", action="store_true",
                         help="파일명을 수집 날짜 대신 오늘 날짜로 저장")
+    parser.add_argument("--search", default="",
+                        help="크롤링 대신 저장된 수집 엑셀의 제목에서 키워드를 추려 별도 엑셀로 저장. "
+                             "--range로 파일 날짜 제한, --oids로 언론사 필터, --pdf로 매칭 기사 본문 PDF")
     parser.add_argument("--max-page", type=int, default=DEFAULT_MAX_PAGE)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="목록 페이지 요청 간 대기 시간(초)")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="요청 실패 시 재시도 횟수")
     parser.add_argument("--backoff", type=float, default=DEFAULT_BACKOFF, help="재시도 간 대기 증가 계수")
     parser.add_argument("--link-on-title", action="store_true")
-    parser.add_argument("--oids", nargs="*", default=DEFAULT_OIDS,
-                        help="수집할 언론사 oid 목록. 'all'이면 지면 제공 언론사 전체(30곳)")
+    parser.add_argument("--oids", nargs="*", default=None,
+                        help=f"수집할 언론사 oid 목록(기본 {len(DEFAULT_OIDS)}곳). "
+                             "'all'이면 지면 제공 언론사 전체(30곳)")
     parser.add_argument("--progress-width", type=int, default=120, help="진행률 라인 폭")
     parser.add_argument("--summary", action="store_true", help="날짜별 신문사 수집 요약 출력")
     parser.add_argument("--no-ranking", action="store_true", help="랭킹 시트 생략")
@@ -1227,7 +1408,8 @@ def main():
     parser.add_argument("--pdf-split", action="store_true",
                         help="PDF를 기사별 개별 파일로 저장 (기본: 하나의 PDF로 묶음)")
     parser.add_argument("--pdf-font", default="",
-                        help="PDF 한글 글꼴 ttf 파일 경로 (기본: OS 자동 탐색)")
+                        help="PDF 한글 글꼴 파일 경로 (ttf/ttc/otf, 예: C:\\Windows\\Fonts\\NanumMyeongjo.ttf). "
+                             "미지정 시 OS 자동 탐색")
     parser.add_argument("--pdf-font-size", type=int, default=DEFAULT_PDF_FONT_SIZE,
                         help=f"PDF 본문 글자 크기 pt (기본 {DEFAULT_PDF_FONT_SIZE}, 제목 +3/메타 -2 비례)")
     args = parser.parse_args()
@@ -1238,6 +1420,12 @@ def main():
     if args.oids == ["all"]:
         args.oids = list(OID_TO_NAME.keys())
 
+    # 키워드 추출 모드: 크롤링 없이 저장된 결과에서 추려냄
+    if args.search:
+        run_search_mode(args)
+        return
+
+    args.oids = args.oids or DEFAULT_OIDS
     unknown = [o for o in args.oids if o not in OID_TO_NAME]
     if unknown:
         print(f"[경고] 지면 뉴스 제공 목록에 없는 oid: {unknown} (그대로 시도합니다)")
@@ -1386,11 +1574,23 @@ class PdfGuiApp:
         self.last_out_dir: str | None = None
 
         settings = self._load_settings()
-        saved_oids = settings.get("oids") or DEFAULT_OIDS
+        # 저장된 적 없으면(첫 실행) 기본 8곳. 빈 리스트([])는 '전체 해제'를 의도한 것이므로 그대로 유지.
+        # ( `... or DEFAULT_OIDS` 로 쓰면 빈 리스트가 falsy라 전체 해제가 기본값으로 되돌아감 )
+        saved_oids = settings.get("oids")
+        if saved_oids is None:
+            saved_oids = DEFAULT_OIDS
 
-        # excel: 엑셀만 / excel_pdf: 엑셀+PDF / pdf_only: PDF만(TOP 랭킹 본문)
-        self.output_mode = tk.StringVar(value=settings.get("output_mode", "excel"))
-        self.date_var = tk.StringVar(value=settings.get("date_range") or get_today_str())
+        # 작업(task): collect=뉴스 수집 / search=키워드 검색
+        # 예전 설정(output_mode: excel/excel_pdf/pdf_only/keyword)에서 마이그레이션
+        task, out_excel, out_pdf = self._migrate_task(settings)
+        self.task_mode = tk.StringVar(value=settings.get("task_mode", task))
+        self.out_excel_var = tk.BooleanVar(value=settings.get("out_excel", out_excel))
+        self.out_pdf_var = tk.BooleanVar(value=settings.get("out_pdf", out_pdf))
+
+        # 저장된 적 없으면 오늘 날짜. 빈 문자열("")은 검색 모드의 '전체 기간'을 의도한 것이라 유지.
+        # (수집 모드에서 비어 있어도 실행 시 오늘로 처리되므로 안전)
+        _saved_date = settings.get("date_range")
+        self.date_var = tk.StringVar(value=get_today_str() if _saved_date is None else _saved_date)
         self.out_dir_var = tk.StringVar(value=settings.get("out_dir", ""))
         self.name_today_var = tk.BooleanVar(value=settings.get("name_today", False))
         self.pdf_top_var = tk.IntVar(value=settings.get("pdf_top", DEFAULT_PDF_TOP))
@@ -1399,6 +1599,10 @@ class PdfGuiApp:
         self.pdf_font_custom = settings.get("pdf_font_custom", "")
         self.pdf_font_size_var = tk.IntVar(value=settings.get("pdf_font_size", DEFAULT_PDF_FONT_SIZE))
         self.sched_time_var = tk.StringVar(value=settings.get("sched_time", "07:00"))
+        self.keyword_var = tk.StringVar(value=settings.get("keyword", ""))
+        self.keyword_pdf_var = tk.BooleanVar(value=settings.get("keyword_pdf", False))
+        # 수집 모드에서 '이번 수집분도 키워드로 추리기'
+        self.collect_kw_var = tk.BooleanVar(value=settings.get("collect_keyword", False))
         self.status_var = tk.StringVar(value="대기 중")
         self.oid_vars: dict[str, tk.BooleanVar] = {}
         self._saved_oids = saved_oids
@@ -1406,6 +1610,18 @@ class PdfGuiApp:
         self._build_widgets()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._poll_log_queue)
+
+    @staticmethod
+    def _migrate_task(settings: dict) -> Tuple[str, bool, bool]:
+        # 예전 output_mode → (task, out_excel, out_pdf) 기본값
+        old = settings.get("output_mode")
+        mapping = {
+            "excel": ("collect", True, False),
+            "excel_pdf": ("collect", True, True),
+            "pdf_only": ("collect", False, True),
+            "keyword": ("search", True, False),
+        }
+        return mapping.get(old, ("collect", True, False))
 
     # ---------- 설정 저장/복원 ----------
     def _load_settings(self) -> dict:
@@ -1425,7 +1641,9 @@ class PdfGuiApp:
         except tk.TclError:
             pdf_font_size = DEFAULT_PDF_FONT_SIZE
         data = {
-            "output_mode": self.output_mode.get(),
+            "task_mode": self.task_mode.get(),
+            "out_excel": self.out_excel_var.get(),
+            "out_pdf": self.out_pdf_var.get(),
             "date_range": self.date_var.get().strip(),
             "out_dir": self.out_dir_var.get().strip(),
             "name_today": self.name_today_var.get(),
@@ -1436,6 +1654,9 @@ class PdfGuiApp:
             "pdf_font_custom": self.pdf_font_custom,
             "pdf_font_size": pdf_font_size,
             "sched_time": self.sched_time_var.get().strip(),
+            "keyword": self.keyword_var.get().strip(),
+            "keyword_pdf": self.keyword_pdf_var.get(),
+            "collect_keyword": self.collect_kw_var.get(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -1451,14 +1672,31 @@ class PdfGuiApp:
     def _build_widgets(self):
         pad = {"padx": 8, "pady": 4}
 
-        mode_frame = ttk.LabelFrame(self.root, text="출력 옵션")
-        mode_frame.pack(fill="x", **pad)
-        ttk.Radiobutton(mode_frame, text="Excel만 (지면기사 정리)", variable=self.output_mode,
-                        value="excel", command=self._on_mode_change).pack(anchor="w")
-        ttk.Radiobutton(mode_frame, text="Excel + PDF (TOP 랭킹 본문 포함)", variable=self.output_mode,
-                        value="excel_pdf", command=self._on_mode_change).pack(anchor="w")
-        ttk.Radiobutton(mode_frame, text="PDF만 (TOP 랭킹 본문)", variable=self.output_mode,
-                        value="pdf_only", command=self._on_mode_change).pack(anchor="w")
+        # === 1) 작업 선택 (라디오) ===
+        task_frame = ttk.LabelFrame(self.root, text="작업 선택")
+        task_frame.pack(fill="x", **pad)
+        ttk.Radiobutton(task_frame, text="뉴스 수집 (네이버에서 새로 가져오기)",
+                        variable=self.task_mode, value="collect",
+                        command=self._on_mode_change).pack(anchor="w")
+        ttk.Radiobutton(task_frame, text="키워드 검색 (이미 저장된 수집 결과에서 찾기)",
+                        variable=self.task_mode, value="search",
+                        command=self._on_mode_change).pack(anchor="w")
+
+        # === 2) 출력 형식 (수집 모드 전용, 체크박스) ===
+        self.format_frame = ttk.LabelFrame(self.root, text="출력 형식 (원하는 것 체크)")
+        fr = ttk.Frame(self.format_frame)
+        fr.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Checkbutton(fr, text="Excel (지면기사 정리)", variable=self.out_excel_var,
+                        command=self._on_mode_change).pack(side="left")
+        ttk.Checkbutton(fr, text="PDF (TOP 랭킹 본문)", variable=self.out_pdf_var,
+                        command=self._on_mode_change).pack(side="left", padx=(12, 0))
+        kwc = ttk.Frame(self.format_frame)
+        kwc.pack(fill="x", padx=4, pady=(2, 4))
+        ttk.Checkbutton(kwc, text="이번 수집분에서 키워드로도 추리기:", variable=self.collect_kw_var,
+                        command=self._on_mode_change).pack(side="left")
+        ttk.Entry(kwc, textvariable=self.keyword_var, width=20).pack(side="left", padx=(4, 0))
+        ttk.Label(kwc, text="(선택한 신문사·기간의 이번 수집 결과에서 제목 검색 → 별도 엑셀)",
+                  foreground="gray40").pack(side="left", padx=(6, 0))
 
         # --- 수집 옵션(모든 모드 공용) ---
         self.crawl_frame = ttk.LabelFrame(self.root, text="수집 옵션")
@@ -1539,6 +1777,23 @@ class PdfGuiApp:
         ttk.Label(self.pdf_opt_frame, text=pdf_help, foreground="gray25",
                   justify="left").pack(anchor="w", padx=8, pady=(2, 6))
 
+        # --- 키워드 추출 옵션(keyword 모드 전용) ---
+        self.keyword_frame = ttk.LabelFrame(self.root, text="키워드 추출")
+        kw_row = ttk.Frame(self.keyword_frame)
+        kw_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(kw_row, text="키워드:").pack(side="left")
+        ttk.Entry(kw_row, textvariable=self.keyword_var, width=24).pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(kw_row, text="매칭 기사 본문 PDF도 생성",
+                        variable=self.keyword_pdf_var,
+                        command=self._on_mode_change).pack(side="left")
+        kw_help = (
+            "· 저장 폴더의 수집 엑셀(naver_news_all_*.xlsx, 예전 news_02/03 포함) 제목에서 키워드를 찾습니다.\n"
+            "· 날짜를 비우면 전체 파일 검색, 체크된 신문사만 결과에 포함(전체 선택 버튼 활용).\n"
+            "· 결과: 뉴스\\검색\\검색_키워드_날짜_시각.xlsx (+ PDF 옵션 시 뉴스_PDF\\검색\\)"
+        )
+        ttk.Label(self.keyword_frame, text=kw_help, foreground="gray25",
+                  justify="left").pack(anchor="w", padx=8, pady=(2, 6))
+
         # --- 시스템 등록(Windows 전용) ---
         self.sys_frame = ttk.LabelFrame(self.root, text="시스템 등록 (Windows)")
         self.sys_frame.pack(fill="x", **pad)
@@ -1588,13 +1843,24 @@ class PdfGuiApp:
         self._refresh_system_status()
 
     def _on_mode_change(self):
-        mode = self.output_mode.get()
-        self.crawl_frame.pack_forget()
-        self.pdf_opt_frame.pack_forget()
-        # 시스템 등록 프레임 위로 순서 유지를 위해 그 앞에 배치
+        task = self.task_mode.get()
+        for fr in (self.format_frame, self.crawl_frame, self.pdf_opt_frame, self.keyword_frame):
+            fr.pack_forget()
+
+        # 작업별 프레임 배치 (시스템 등록 프레임 앞에)
+        if task == "collect":
+            self.format_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
         self.crawl_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
-        if mode in ("excel_pdf", "pdf_only"):
+        if task == "search":
+            self.keyword_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
+
+        # PDF 옵션은 PDF가 실제로 만들어질 때만 노출
+        show_pdf = ((task == "collect" and self.out_pdf_var.get())
+                    or (task == "search" and self.keyword_pdf_var.get()))
+        if show_pdf:
             self.pdf_opt_frame.pack(fill="x", padx=8, pady=4, before=self.sys_frame)
+
+        self.run_button.configure(text="검색 시작" if task == "search" else "수집 시작")
 
     def _set_all_oids(self, value: bool):
         for var in self.oid_vars.values():
@@ -1606,8 +1872,16 @@ class PdfGuiApp:
             self.out_dir_var.set(os.path.normpath(path))
 
     def _pick_font_file(self):
+        # 이전에 고른 폰트가 있으면 그 폴더, 없으면 시스템 폰트 폴더에서 시작
+        if self.pdf_font_custom and os.path.exists(self.pdf_font_custom):
+            init_dir = os.path.dirname(self.pdf_font_custom)
+        else:
+            init_dir = system_fonts_dir()
         path = filedialog.askopenfilename(
-            title="PDF 글꼴(ttf) 선택", filetypes=[("TrueType 폰트", "*.ttf"), ("모든 파일", "*.*")]
+            title="PDF 글꼴 파일 선택 (ttf / ttc / otf)",
+            initialdir=init_dir,
+            filetypes=[("글꼴 파일", "*.ttf *.ttc *.otf"), ("TrueType", "*.ttf"),
+                       ("모든 파일", "*.*")],
         )
         if path:
             self.pdf_font_custom = path
@@ -1658,7 +1932,7 @@ class PdfGuiApp:
         self._refresh_system_status()
 
     def _build_schedule_args(self) -> str:
-        # 현재 화면 설정을 스케줄 실행 인자로 변환(날짜는 실행 시점의 '오늘')
+        # 현재 화면 설정을 스케줄 실행 인자로 변환(날짜는 실행 시점의 '오늘', 수집 작업 전용)
         oids = [oid for oid, var in self.oid_vars.items() if var.get()]
         args = ["--today", "--oids", *oids]
         out_dir = self.out_dir_var.get().strip()
@@ -1666,7 +1940,7 @@ class PdfGuiApp:
             args += ["--out-dir", f'"{out_dir}"']
         if self.name_today_var.get():
             args.append("--name-today")
-        if self.output_mode.get() in ("excel_pdf", "pdf_only"):
+        if self.out_pdf_var.get():
             args += ["--pdf", "--pdf-top", str(self.pdf_top_var.get()),
                      "--pdf-font-size", str(self.pdf_font_size_var.get())]
             if self.pdf_split_var.get():
@@ -1736,11 +2010,30 @@ class PdfGuiApp:
         if not any(v.get() for v in self.oid_vars.values()):
             messagebox.showerror("오류", "신문사를 하나 이상 선택하세요.")
             return
-        try:
-            dates = parse_date_or_range_line(self.date_var.get().strip() or get_today_str())
-        except ValueError as e:
-            messagebox.showerror("오류", f"날짜 형식 오류: {e}")
-            return
+        task = self.task_mode.get()
+        if task == "search":
+            if not self.keyword_var.get().strip():
+                messagebox.showerror("오류", "키워드를 입력하세요.")
+                return
+            date_text = self.date_var.get().strip()
+            try:
+                # 검색: 날짜를 비우면 저장된 전체 파일 검색
+                dates = parse_date_or_range_line(date_text) if date_text else None
+            except ValueError as e:
+                messagebox.showerror("오류", f"날짜 형식 오류: {e}")
+                return
+        else:  # collect
+            if not (self.out_excel_var.get() or self.out_pdf_var.get() or self.collect_kw_var.get()):
+                messagebox.showerror("오류", "출력 형식을 하나 이상 선택하세요 (Excel/PDF/키워드).")
+                return
+            if self.collect_kw_var.get() and not self.keyword_var.get().strip():
+                messagebox.showerror("오류", "키워드 추리기를 켰으면 키워드를 입력하세요.")
+                return
+            try:
+                dates = parse_date_or_range_line(self.date_var.get().strip() or get_today_str())
+            except ValueError as e:
+                messagebox.showerror("오류", f"날짜 형식 오류: {e}")
+                return
 
         self._save_settings()
         self.run_button.configure(state="disabled")
@@ -1748,22 +2041,68 @@ class PdfGuiApp:
         self.worker = threading.Thread(target=self._run_job, args=(dates,), daemon=True)
         self.worker.start()
 
-    def _run_job(self, dates: list):
-        mode = self.output_mode.get()
+    def _run_job(self, dates):
+        task = self.task_mode.get()
         try:
             # 크롤링 함수들의 print/진행률 출력도 GUI 로그에 표시
             with contextlib.redirect_stdout(_QueueWriter(self.log_queue)):
-                self._job_crawl(
-                    dates,
-                    make_excel=(mode in ("excel", "excel_pdf")),
-                    make_pdf=(mode in ("excel_pdf", "pdf_only")),
-                )
+                if task == "search":
+                    self._job_search(dates)
+                else:
+                    self._job_crawl(dates)
         except Exception as e:
             self._log(f"[오류] {e}")
         finally:
             self.root.after(0, lambda: self.run_button.configure(state="normal"))
 
-    def _job_crawl(self, dates: list, make_excel: bool, make_pdf: bool):
+    def _job_search(self, dates):
+        """키워드 추출: 저장된 수집 엑셀에서 제목 검색 (dates=None이면 전체 파일)"""
+        t0 = time.time()
+        run_stamp = datetime.now().strftime("%H%M")
+        set_output_base(self.out_dir_var.get())
+        keyword = self.keyword_var.get().strip()
+        presses = {OID_TO_NAME[o] for o, v in self.oid_vars.items() if v.get()}
+
+        self._log(f"[검색] 키워드 '{keyword}' — 저장된 수집 엑셀에서 추출 "
+                  f"(파일 날짜: {'전체' if not dates else f'{dates[0]}~{dates[-1]}'}, "
+                  f"언론사 {len(presses)}곳)")
+        matches, n_files = search_saved_articles(keyword, dates, presses)
+        self._log(f"[검색] 파일 {n_files}개 검색 → {len(matches)}건 일치")
+
+        if not matches:
+            self._set_status("완료 (일치 없음)")
+            self.root.after(0, lambda: messagebox.showinfo("완료", "일치하는 기사가 없습니다."))
+            return
+
+        path = save_search_excel(keyword, matches, run_stamp=run_stamp)
+        self._log(f"[저장] 검색 결과 엑셀: {path} ({len(matches)}건)")
+        self.last_out_dir = os.path.dirname(path)
+
+        if self.keyword_pdf_var.get():
+            session = build_session(retries=DEFAULT_RETRIES, backoff=DEFAULT_BACKOFF)
+            pdf_font_files = resolve_pdf_font(self.pdf_font_var.get(), self.pdf_font_custom)
+            out = make_search_pdf(session, keyword, matches, DEFAULT_TIMEOUT,
+                                  run_stamp=run_stamp, split=self.pdf_split_var.get(),
+                                  pdf_font_size=self.pdf_font_size_var.get(),
+                                  pdf_font_files=pdf_font_files)
+            if out:
+                self.last_out_dir = out if os.path.isdir(out) else os.path.dirname(out)
+
+        elapsed = time.time() - t0
+        self._log(f"[완료] 키워드 추출 완료 (총 {elapsed:.0f}초)")
+        self._set_status(f"완료 (총 {elapsed:.0f}초)")
+        if self.last_out_dir:
+            self.root.after(0, lambda: self.open_folder_button.configure(state="normal"))
+        self.root.after(0, lambda: messagebox.showinfo("완료", "작업이 완료되었습니다."))
+
+    def _job_crawl(self, dates: list):
+        make_excel = self.out_excel_var.get()
+        make_pdf = self.out_pdf_var.get()
+        do_kw = self.collect_kw_var.get()
+        keyword = self.keyword_var.get().strip()
+        # 키워드 필터는 지면기사 제목을 대상으로 하므로 그때도 목록 수집이 필요
+        need_paper = make_excel or do_kw
+
         oids = [oid for oid, var in self.oid_vars.items() if var.get()]
         session = build_session(retries=DEFAULT_RETRIES, backoff=DEFAULT_BACKOFF)
         today = get_today_str()
@@ -1780,16 +2119,22 @@ class PdfGuiApp:
         if make_pdf:
             pdf_font_files = resolve_pdf_font(self.pdf_font_var.get(), self.pdf_font_custom)
 
-        pdf_mode_txt = ""
+        outputs = []
+        if make_excel:
+            outputs.append("Excel")
         if make_pdf:
-            pdf_mode_txt = ", PDF " + ("기사별" if self.pdf_split_var.get() else "묶음")
+            outputs.append("PDF " + ("기사별" if self.pdf_split_var.get() else "묶음"))
+        if do_kw:
+            outputs.append(f"키워드추림('{keyword}')")
         self._log(f"[정보] 수집 시작: 날짜 {len(dates)}개 / 신문사 {len(oids)}곳 "
-                  f"(Excel {'O' if make_excel else 'X'}{pdf_mode_txt})")
+                  f"→ {', '.join(outputs)}")
 
+        kw_all = []  # 키워드 추림 대상(여러 날짜 누적)
         for d_idx, date in enumerate(dates, 1):
             self._log(f"===== [{d_idx}/{len(dates)}] {date} =====")
 
-            if make_excel:
+            articles = []
+            if need_paper:
                 self._set_status(f"[{d_idx}/{len(dates)}] {date} | 지면기사 목록 수집 시작...")
                 articles, per_press = collect_paper_articles(
                     session, date, oids, DEFAULT_MAX_PAGE, DEFAULT_TIMEOUT, DEFAULT_DELAY,
@@ -1824,6 +2169,12 @@ class PdfGuiApp:
                 else:
                     self._log("[경고] 저장할 기사가 없습니다. (엑셀 생성 안 함)")
 
+            if do_kw:  # 이번 수집분에서 키워드 매칭 기사 누적
+                kw = keyword.lower()
+                for art in articles:
+                    if kw in art["title"].lower():
+                        kw_all.append({"date": date, **art})
+
             if make_pdf:
                 out_path = make_top_pdf(
                     session, date, rankings, self.pdf_top_var.get(), DEFAULT_TIMEOUT,
@@ -1835,12 +2186,69 @@ class PdfGuiApp:
                     # 기사별 모드는 폴더, 묶음 모드는 파일 경로를 돌려줌
                     self.last_out_dir = out_path if os.path.isdir(out_path) else os.path.dirname(out_path)
 
+        if do_kw:
+            if kw_all:
+                path = save_search_excel(keyword, kw_all, run_stamp=run_stamp)
+                self._log(f"[저장] 키워드 '{keyword}' 추림 결과: {path} ({len(kw_all)}건)")
+                self.last_out_dir = os.path.dirname(path)
+            else:
+                self._log(f"[정보] 키워드 '{keyword}'와 일치하는 기사가 이번 수집분에 없습니다.")
+
         elapsed = time.time() - t0
         self._log(f"[완료] 전체 완료: 날짜 {len(dates)}개 처리 (총 {elapsed:.0f}초)")
         self._set_status(f"완료 (총 {elapsed:.0f}초)")
         if self.last_out_dir:
             self.root.after(0, lambda: self.open_folder_button.configure(state="normal"))
         self.root.after(0, lambda: messagebox.showinfo("완료", "작업이 완료되었습니다."))
+
+
+def _monitor_workarea_at(x: int, y: int):
+    """(x,y) 지점이 속한 모니터의 작업 영역(작업표시줄 제외) 사각형을 반환.
+    다중 모니터에서 커서가 있는 화면을 알아내는 용도. 반환: (left, top, right, bottom) 또는 None"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        MONITOR_DEFAULTTONEAREST = 2
+        pt = wintypes.POINT(x, y)
+        hmon = ctypes.windll.user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return None
+
+
+def position_window_at_cursor(root):
+    """창을 현재 커서 위치를 중심으로 배치(다중 모니터: 커서가 있는 화면 안에 들어오도록 보정)."""
+    try:
+        root.update_idletasks()
+        w = root.winfo_reqwidth() or root.winfo_width()
+        h = root.winfo_reqheight() or root.winfo_height()
+        cx, cy = root.winfo_pointerx(), root.winfo_pointery()
+        area = _monitor_workarea_at(cx, cy)
+        if area:
+            left, top, right, bottom = area
+        else:  # 폴백: 기본(주) 화면 전체
+            left, top = 0, 0
+            right, bottom = root.winfo_screenwidth(), root.winfo_screenheight()
+        # 커서 중심 배치 후 해당 모니터 경계 안으로 클램프
+        x = min(max(cx - w // 2, left), max(left, right - w))
+        y = min(max(cy - h // 2, top), max(top, bottom - h))
+        root.geometry(f"+{int(x)}+{int(y)}")
+    except Exception:
+        pass  # 위치 지정 실패해도 창은 정상적으로 뜬다
 
 
 def run_gui():
@@ -1850,7 +2258,10 @@ def run_gui():
         print("       콘솔 모드는 인자와 함께 실행하세요. 예) python main.py --cli")
         sys.exit(1)
     root = tk.Tk()
+    root.withdraw()  # 위치 잡기 전 깜빡임 방지
     PdfGuiApp(root)
+    position_window_at_cursor(root)
+    root.deiconify()
     root.mainloop()
 
 # ========================================
