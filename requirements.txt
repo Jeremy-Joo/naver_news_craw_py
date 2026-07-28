@@ -1,0 +1,11 @@
+# 다른 PC에서 소스로 실행할 때: pip install -r requirements.txt
+# (exe 배포본은 라이브러리가 내장돼 있어 설치 불필요)
+requests>=2.31
+beautifulsoup4>=4.12
+pandas>=2.0
+openpyxl>=3.1
+fpdf2>=2.7.6  # 2단 조판(text_columns)이 2.7.6부터 지원
+
+# exe 빌드용(선택): build_exe.bat=nuitka, build_exe_basic.bat=pyinstaller
+# nuitka>=2.0
+# pyinstaller>=6.0

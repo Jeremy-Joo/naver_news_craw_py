@@ -85,7 +85,7 @@ DEFAULT_TIMEOUT = 10
 DEFAULT_DELAY = 0.3  # 목록/랭킹 요청 간 대기(초). 네이버 차단 방지용
 DEFAULT_RETRIES = 3  # 일시적 오류 시 재시도 횟수
 DEFAULT_BACKOFF = 0.5  # 재시도 간 대기 증가 계수(0.5 → 0.5s, 1.0s, 2.0s ...)
-OUTPUT_ROOT = "뉴스"  # 엑셀 저장 최상위 폴더(아래에 월별 YYYYMM 하위 폴더 생성)
+OUTPUT_ROOT = "뉴스"  # 엑셀 저장 최상위 폴더(아래에 월별 YYYY_MM 하위 폴더 생성)
 
 PDF_OUTPUT_ROOT = "뉴스_PDF"
 DEFAULT_PDF_TOP = 20  # 신문사당 PDF 본문 최대 기사 수
@@ -128,6 +128,19 @@ def find_korean_font() -> Tuple[str, str]:
 
 
 DEFAULT_PDF_FONT_SIZE = 11  # PDF 본문 글자 크기(pt). 제목은 +3, 메타정보는 -2로 비례
+
+# PDF 용지 비율: 이름 → (가로mm, 세로mm). A4는 fpdf 기본 세로형 포맷을 그대로 쓴다.
+# 가로폭은 A4 긴 변(297mm)으로 맞추고 세로를 비율대로 줄인 가로형 용지.
+PDF_RATIOS: Dict[str, object] = {
+    "A4": "A4",
+    "4:3": (297, 222.8),
+    "16:9": (297, 167.1),
+    "21:9": (297, 127.3),
+}
+DEFAULT_PDF_RATIO = "A4"
+# 2단 조판의 단 간격(mm)과 줄 높이 배수(hgt()의 0.62mm/pt를 배수로 환산한 값)
+PDF_COLUMN_GUTTER = 8
+PDF_LINE_HEIGHT_RATIO = 1.76
 
 # 시스템 폰트 폴더(글꼴 목록 및 '직접 선택' 대화상자 시작 위치)
 def system_fonts_dir() -> str:
@@ -303,18 +316,33 @@ def scheduler_is_registered() -> bool:
 FEW_PRESS_MAX = 8  # 이 수 이하면 '적은' 언론사로 간주(기존 기본 8곳 기준)
 
 
-def pick_body_delay(n_press: int) -> float:
-    """본문 요청 간 대기 시간(초)을 무작위로 고른다.
-    고정 간격은 기계 패턴이 뚜렷해 차단에 취약하므로 지터를 섞고,
-    언론사가 많을수록(총 요청량이 클수록) 구간을 위로 올린다.
-    - 8곳 이하: 1.2~1.4초 (평균 약 1.3초)
-    - 9곳 이상: 수에 비례해 1.5초에서 2.3초 구간으로 상승 (30곳에서 상한)
+def body_delay_range(n_press: int, total_items: int = 0) -> Tuple[float, float]:
+    """본문 요청 간 대기 구간(초). 언론사 수와 전체 수집량이 늘수록 위로 올린다.
+    - 8곳 이하: 1.2초부터
+    - 9곳 이상: 수에 비례해 1.5~2.0초로 상승(30곳에서 상한)
+    - 총량 가중: 100건을 넘어서면 100건마다 0.3초씩, 최대 1.5초까지 추가
+      (지면기사까지 담으면 요청이 수백 건이 되므로 더 느슨하게 간다)
     """
     if n_press <= FEW_PRESS_MAX:
-        return random.uniform(1.2, 1.4)
-    t = min(1.0, (n_press - FEW_PRESS_MAX) / 22)  # 9곳≈0.05 → 30곳=1.0
-    lo = 1.5 + 0.5 * t
-    return random.uniform(lo, min(lo + 0.3, 2.3))
+        lo = 1.2
+    else:
+        t = min(1.0, (n_press - FEW_PRESS_MAX) / 22)  # 9곳≈0.05 → 30곳=1.0
+        lo = 1.5 + 0.5 * t
+    lo += min(1.5, max(0, total_items - 100) / 100 * 0.3)
+    return lo, lo + 0.3
+
+
+def pick_body_delay(n_press: int, total_items: int = 0) -> float:
+    """본문 요청 간 대기 시간(초). 고정 간격은 기계 패턴이 뚜렷해 차단에
+    취약하므로 구간 안에서 무작위로 고른다."""
+    lo, hi = body_delay_range(n_press, total_items)
+    return random.uniform(lo, hi)
+
+
+def estimate_collect_seconds(n_press: int, total_items: int) -> float:
+    """예상 소요 시간(초). 딜레이 평균에 요청 자체 시간(건당 0.4초)을 더한다."""
+    lo, hi = body_delay_range(n_press, total_items)
+    return total_items * ((lo + hi) / 2 + 0.4)
 
 # ========================================
 # 콘솔: 한 줄 진행률 표시(B 방식)
@@ -682,11 +710,17 @@ def write_workbook(df: pd.DataFrame, articles: List[Dict], filename: str, link_o
         autofit_worksheet_columns(ws_all)
         apply_table_ui(ws_all)
 
+def month_dir_name(date_str: str) -> str:
+    # 월별 폴더명: 20260612 → 2026_06 (날짜 형식이 아니면 '기타')
+    if len(date_str) >= 6 and date_str[:6].isdigit():
+        return f"{date_str[:4]}_{date_str[4:6]}"
+    return "기타"
+
+
 def build_output_path(date_str: str, suffix: str = "", run_stamp: str = "") -> str:
-    # 뉴스/202606/naver_news_all_20260612_1030.xlsx 형태로 경로 구성(폴더 자동 생성)
+    # 뉴스/2026_06/naver_news_all_20260612_1030.xlsx 형태로 경로 구성(폴더 자동 생성)
     # run_stamp(실행 시각 HHMM)가 있으면 붙여서 실행할 때마다 새 파일을 만든다
-    month = date_str[:6] if len(date_str) >= 6 and date_str[:6].isdigit() else "기타"
-    out_dir = os.path.join(excel_root(), month)
+    out_dir = os.path.join(excel_root(), month_dir_name(date_str))
     os.makedirs(out_dir, exist_ok=True)
     stamp = f"_{run_stamp}" if run_stamp else ""
     return os.path.join(out_dir, f"naver_news_all_{date_str}{stamp}{suffix}.xlsx")
@@ -957,8 +991,9 @@ def fetch_article_body(session: requests.Session, url: str, timeout: int) -> Tup
 
 def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
               font_size: int = DEFAULT_PDF_FONT_SIZE,
-              font_files: Optional[Tuple[str, str]] = None):
-    pdf = FPDF(format="A4")
+              font_files: Optional[Tuple[str, str]] = None,
+              ratio: str = DEFAULT_PDF_RATIO, two_col: bool = False):
+    pdf = FPDF(format=PDF_RATIOS.get(ratio, "A4"))
     pdf.set_auto_page_break(auto=True, margin=15)
     font_regular, font_bold = font_files or find_korean_font()
     pdf.add_font("Malgun", "", font_regular)
@@ -976,6 +1011,16 @@ def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
     def line(text: str, height: float):
         pdf.multi_cell(0, height, text, wrapmode=WrapMode.CHAR, new_x="LMARGIN", new_y="NEXT")
 
+    # 본문은 2단 조판 옵션에 따라 흐름이 달라진다(제목/메타는 항상 전폭).
+    def body_block(text: str):
+        if not two_col:
+            line(text, hgt(font_size))
+            return
+        with pdf.text_columns(ncols=2, gutter=PDF_COLUMN_GUTTER,
+                              line_height=PDF_LINE_HEIGHT_RATIO,
+                              wrapmode=WrapMode.CHAR) as cols:
+            cols.write(text)
+
     for art in articles:
         pdf.add_page()
         pdf.set_font("Malgun", "B", size_title)
@@ -990,7 +1035,7 @@ def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
         pdf.ln(4)
 
         pdf.set_font("Malgun", "", font_size)
-        line(art["body"], hgt(font_size))
+        body_block(art["body"])
 
     if failures:
         pdf.add_page()
@@ -1004,19 +1049,18 @@ def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
     pdf.output(out_path)
 
 
-def build_pdf_output_path(label: str, mode: str, run_stamp: str = "") -> str:
-    month = label[:6] if len(label) >= 6 and label[:6].isdigit() else "기타"
-    out_dir = os.path.join(pdf_root(), month)
+def build_pdf_output_path(label: str, mode: str, run_stamp: str = "",
+                          suffix: str = "") -> str:
+    out_dir = os.path.join(pdf_root(), month_dir_name(label))
     os.makedirs(out_dir, exist_ok=True)
     stamp = f"_{run_stamp}" if run_stamp else ""
-    return os.path.join(out_dir, f"news_pdf_{mode}_{label}{stamp}.pdf")
+    return os.path.join(out_dir, f"news_pdf_{mode}_{label}{stamp}{suffix}.pdf")
 
 
 def build_pdf_split_dir(date: str, run_stamp: str = "") -> str:
-    # 기사별 개별 PDF 저장 폴더: 뉴스_PDF/202607/기사별_20260707_1030/
-    month = date[:6] if len(date) >= 6 and date[:6].isdigit() else "기타"
+    # 기사별 개별 PDF 저장 폴더: 뉴스_PDF/2026_07/기사별_20260707_1030/
     stamp = f"_{run_stamp}" if run_stamp else ""
-    out_dir = os.path.join(pdf_root(), month, f"기사별_{date}{stamp}")
+    out_dir = os.path.join(pdf_root(), month_dir_name(date), f"기사별_{date}{stamp}")
     os.makedirs(out_dir, exist_ok=True)
     return out_dir
 
@@ -1124,46 +1168,48 @@ def collect_rankings(session, date: str, oids: List[str], timeout: int, delay: f
     return rankings
 
 
-def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
-                 timeout: int, progress_width: int = 120, run_stamp: str = "",
-                 split: bool = False, label: str = "",
-                 pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
-                 pdf_font_files: Optional[Tuple[str, str]] = None) -> Optional[str]:
-    """수집해 둔 랭킹에서 신문사당 상위 pdf_top건 본문을 받아 PDF 생성.
-    - split=False: 전체 기사를 하나의 PDF로 묶음 → news_pdf_top20_날짜_시각.pdf
-    - split=True : 기사별 개별 PDF        → 기사별_날짜_시각\\NNN_신문사_제목.pdf
-    - label: 파일명 날짜 부분을 수집 날짜 대신 이 값(예: 오늘)으로 사용
-    본문 요청 딜레이는 언론사 수에 비례해 자동 결정(pick_body_delay).
-    반환: 생성된 파일(묶음) 또는 폴더(기사별) 경로, 실패 시 None"""
-    name_label = label or date
-    per_press_count = Counter()
+def pick_pdf_items(rankings: List[Dict], papers: Optional[List[Dict]],
+                   pdf_top: int, paper_top: int,
+                   use_ranking: bool = True, use_paper: bool = False) -> List[Dict]:
+    """PDF 본문을 받을 기사를 고른다(URL 기준 중복 제거).
+    - 랭킹: 신문사당 pdf_top건. 네이버가 20건까지만 주므로 그게 사실상 상한
+    - 지면기사: 신문사당 paper_top건. 랭킹과 병행하면 합산된다
+    """
     seen = set()
-    items: List[Dict] = []  # 랭킹 항목(url/press/rank/title) — 진행 표시에 활용
-    for r in rankings:  # crawl_press_ranking이 rank순으로 정렬해 반환
-        if per_press_count[r["press"]] >= pdf_top or r["url"] in seen:
-            continue
-        seen.add(r["url"])
-        per_press_count[r["press"]] += 1
-        items.append(r)
+    items: List[Dict] = []
 
-    if not items:
-        print("[경고] PDF 대상 기사가 없습니다(랭킹 미수집).")
-        return None
+    if use_ranking:
+        per_press = Counter()
+        for r in rankings:  # crawl_press_ranking이 rank순으로 정렬해 반환
+            if per_press[r["press"]] >= pdf_top or r["url"] in seen:
+                continue
+            seen.add(r["url"])
+            per_press[r["press"]] += 1
+            items.append(r)
 
-    if not split:
-        out_path = build_pdf_output_path(name_label, "top20", run_stamp=run_stamp)
-        if os.path.exists(out_path):
-            print(f"[정보] PDF가 이미 있어 본문 수집을 건너뜁니다: {out_path}")
-            return None
+    if use_paper and papers:
+        per_press = Counter()
+        for a in papers:
+            if per_press[a["press"]] >= paper_top or a["url"] in seen:
+                continue
+            seen.add(a["url"])
+            per_press[a["press"]] += 1
+            # 지면기사는 순위·조회수가 없어 목록 순서를 순번으로 쓴다
+            items.append({"press": a["press"], "rank": per_press[a["press"]],
+                          "views": None, "title": a["title"], "url": a["url"]})
 
-    n_press = len(per_press_count)
+    return items
+
+
+def fetch_pdf_bodies(session, items: List[Dict], date: str, timeout: int,
+                     progress_width: int = 120) -> Tuple[List[Dict], List[Dict]]:
+    """고른 기사들의 본문을 받는다. 반환: (기사, 실패목록)
+    실패 항목에는 신문사를 함께 남겨 신문사별 PDF에 나눠 담을 수 있게 한다."""
+    n_press = len({it["press"] for it in items}) or 1
     total = len(items)
-    print(f"[정보] PDF 본문 수집 대상: {total}건 "
-          f"(신문사 {n_press}곳 × 최대 {pdf_top}건, 딜레이 자동) → "
-          f"{'기사별 개별 PDF' if split else '단일 PDF 묶음'}")
-
     articles: List[Dict] = []
     failures: List[Dict] = []
+
     for i, it in enumerate(items, 1):
         title_short = (it.get("title") or "")[:28]
         progress_line(
@@ -1174,19 +1220,48 @@ def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
         if article:
             articles.append(article)
         else:
-            failures.append({"url": it["url"], "reason": err})
+            failures.append({"press": it["press"], "url": it["url"], "reason": err})
             progress_clear(progress_width)
             print(f"[경고] 본문 실패 [{i}/{total}] {it['press']}: {err}")
         if i < total:
-            time.sleep(pick_body_delay(n_press))
+            time.sleep(pick_body_delay(n_press, total))
+
     progress_done(f"{date} | 본문 수집 완료: 성공 {len(articles)}건 / 실패 {len(failures)}건",
                   width=progress_width)
+    return articles, failures
 
+
+def group_by_press(articles: List[Dict], failures: List[Dict],
+                   split_press: bool) -> List[Tuple[str, List[Dict], List[Dict]]]:
+    """PDF로 묶을 단위를 나눈다. 반환: [(파일명 접미사, 기사, 실패)]
+    split_press=False면 통째로 하나, True면 신문사마다 하나씩."""
+    if not split_press:
+        return [("", articles, failures)]
+
+    groups: Dict[str, List[Dict]] = {}
+    for art in articles:
+        groups.setdefault(art.get("press") or "기타", []).append(art)
+
+    out = []
+    for press in sorted(groups):
+        fails = [f for f in failures if f.get("press") == press]
+        out.append((f"_{sanitize_filename(press, 12)}", groups[press], fails))
+    return out
+
+
+def write_top_pdfs(articles: List[Dict], failures: List[Dict], name_label: str,
+                   run_stamp: str, split: bool, split_press: bool, date: str,
+                   progress_width: int = 120,
+                   pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
+                   pdf_font_files: Optional[Tuple[str, str]] = None,
+                   pdf_ratio: str = DEFAULT_PDF_RATIO,
+                   pdf_two_col: bool = False) -> Optional[str]:
+    """모아둔 기사로 PDF를 만든다. 반환: 마지막으로 만든 파일(또는 폴더) 경로."""
     if not articles:
         print("[경고] 본문 수집에 성공한 기사가 없어 PDF를 만들지 않습니다.")
         return None
 
-    if split:
+    if split:  # 기사별 개별 PDF (신문사별 분리보다 우선)
         out_dir = build_pdf_split_dir(name_label, run_stamp=run_stamp)
         for idx, art in enumerate(articles, 1):
             progress_line(f"{date} | PDF 생성 [{idx}/{len(articles)}] {art['title'][:30]}",
@@ -1194,7 +1269,8 @@ def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
             fname = (f"{idx:03d}_{sanitize_filename(art['press'], 12)}_"
                      f"{sanitize_filename(art['title'], 30)}.pdf")
             build_pdf([art], [], os.path.join(out_dir, fname),
-                      font_size=pdf_font_size, font_files=pdf_font_files)
+                      font_size=pdf_font_size, font_files=pdf_font_files,
+                      ratio=pdf_ratio, two_col=pdf_two_col)
         progress_done()
         if failures:
             with open(os.path.join(out_dir, "수집실패목록.txt"), "w", encoding="utf-8") as f:
@@ -1203,9 +1279,48 @@ def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
         print(f"[저장] 기사별 PDF 저장 완료: {out_dir} (기사 {len(articles)}건, 실패 {len(failures)}건)")
         return out_dir
 
-    build_pdf(articles, failures, out_path, font_size=pdf_font_size, font_files=pdf_font_files)
-    print(f"[저장] PDF 저장 완료: {out_path} (기사 {len(articles)}건, 실패 {len(failures)}건)")
-    return out_path
+    last_path = None
+    for suffix, arts, fails in group_by_press(articles, failures, split_press):
+        out_path = build_pdf_output_path(name_label, "top20", run_stamp=run_stamp,
+                                         suffix=suffix)
+        build_pdf(arts, fails, out_path, font_size=pdf_font_size,
+                  font_files=pdf_font_files, ratio=pdf_ratio, two_col=pdf_two_col)
+        print(f"[저장] PDF 저장 완료: {out_path} (기사 {len(arts)}건, 실패 {len(fails)}건)")
+        last_path = out_path
+    return last_path
+
+
+def make_top_pdf(session, date: str, rankings: List[Dict], pdf_top: int,
+                 timeout: int, progress_width: int = 120, run_stamp: str = "",
+                 split: bool = False, label: str = "",
+                 pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
+                 pdf_font_files: Optional[Tuple[str, str]] = None,
+                 pdf_ratio: str = DEFAULT_PDF_RATIO,
+                 pdf_two_col: bool = False,
+                 papers: Optional[List[Dict]] = None,
+                 paper_top: int = 0,
+                 use_ranking: bool = True,
+                 split_press: bool = False) -> Optional[str]:
+    """하루치 PDF 생성(랭킹/지면기사 → 본문 → PDF).
+    - split=True : 기사별 개별 PDF → 기사별_날짜_시각\\NNN_신문사_제목.pdf
+    - split_press=True: 신문사마다 PDF 하나씩 (파일명 끝에 _신문사)
+    - label: 파일명 날짜 부분을 수집 날짜 대신 이 값(예: 오늘)으로 사용
+    반환: 생성된 파일(또는 폴더) 경로, 실패 시 None"""
+    name_label = label or date
+    items = pick_pdf_items(rankings, papers, pdf_top, paper_top,
+                           use_ranking=use_ranking, use_paper=paper_top > 0)
+    if not items:
+        print("[경고] PDF 대상 기사가 없습니다(수집 대상 미선택 또는 미수집).")
+        return None
+
+    n_press = len({it["press"] for it in items})
+    print(f"[정보] PDF 본문 수집 대상: {len(items)}건 (신문사 {n_press}곳, 딜레이 자동) → "
+          f"{'기사별 개별 PDF' if split else ('신문사별 PDF' if split_press else '단일 PDF 묶음')}")
+
+    articles, failures = fetch_pdf_bodies(session, items, date, timeout, progress_width)
+    return write_top_pdfs(articles, failures, name_label, run_stamp, split, split_press,
+                          date, progress_width, pdf_font_size, pdf_font_files,
+                          pdf_ratio, pdf_two_col)
 
 # ========================================
 # 키워드 추출: 저장된 수집 엑셀에서 제목에 키워드가 포함된 기사 추리기
@@ -1278,6 +1393,8 @@ def make_search_pdf(session, keyword: str, items: List[Dict], timeout: int,
                     run_stamp: str = "", split: bool = False,
                     pdf_font_size: int = DEFAULT_PDF_FONT_SIZE,
                     pdf_font_files: Optional[Tuple[str, str]] = None,
+                    pdf_ratio: str = DEFAULT_PDF_RATIO,
+                    pdf_two_col: bool = False,
                     progress_width: int = 120) -> Optional[str]:
     """키워드로 추려낸 기사들의 본문을 받아 PDF 생성(묶음 또는 기사별)."""
     label = f"검색_{sanitize_filename(keyword, 20)}_{get_today_str()}"
@@ -1317,7 +1434,8 @@ def make_search_pdf(session, keyword: str, items: List[Dict], timeout: int,
             fname = (f"{idx:03d}_{sanitize_filename(art['press'], 12)}_"
                      f"{sanitize_filename(art['title'], 30)}.pdf")
             build_pdf([art], [], os.path.join(out_dir, fname),
-                      font_size=pdf_font_size, font_files=pdf_font_files)
+                      font_size=pdf_font_size, font_files=pdf_font_files,
+                      ratio=pdf_ratio, two_col=pdf_two_col)
         progress_done()
         if failures:
             with open(os.path.join(out_dir, "수집실패목록.txt"), "w", encoding="utf-8") as f:
@@ -1328,7 +1446,8 @@ def make_search_pdf(session, keyword: str, items: List[Dict], timeout: int,
 
     os.makedirs(base_dir, exist_ok=True)
     out_path = os.path.join(base_dir, f"{label}{stamp}.pdf")
-    build_pdf(articles, failures, out_path, font_size=pdf_font_size, font_files=pdf_font_files)
+    build_pdf(articles, failures, out_path, font_size=pdf_font_size, font_files=pdf_font_files,
+              ratio=pdf_ratio, two_col=pdf_two_col)
     print(f"[저장] PDF 저장 완료: {out_path} (기사 {len(articles)}건, 실패 {len(failures)}건)")
     return out_path
 
@@ -1363,7 +1482,8 @@ def run_search_mode(args):
         pdf_font_files = resolve_pdf_font(custom_path=args.pdf_font)
         make_search_pdf(session, keyword, matches, args.timeout, run_stamp=run_stamp,
                         split=args.pdf_split, pdf_font_size=args.pdf_font_size,
-                        pdf_font_files=pdf_font_files, progress_width=args.progress_width)
+                        pdf_font_files=pdf_font_files, pdf_ratio=args.pdf_ratio,
+                        pdf_two_col=args.pdf_2col, progress_width=args.progress_width)
 
 
 def main():
@@ -1421,6 +1541,19 @@ def main():
                              "미지정 시 OS 자동 탐색")
     parser.add_argument("--pdf-font-size", type=int, default=DEFAULT_PDF_FONT_SIZE,
                         help=f"PDF 본문 글자 크기 pt (기본 {DEFAULT_PDF_FONT_SIZE}, 제목 +3/메타 -2 비례)")
+    parser.add_argument("--pdf-ratio", choices=list(PDF_RATIOS), default=DEFAULT_PDF_RATIO,
+                        help=f"PDF 용지 비율 (기본 {DEFAULT_PDF_RATIO}. A4 외에는 가로 297mm 고정 가로형)")
+    parser.add_argument("--pdf-2col", action="store_true",
+                        help="PDF 본문을 2단으로 조판 (가로가 넓은 16:9/21:9에서 권장)")
+    parser.add_argument("--pdf-no-ranking", action="store_true",
+                        help="PDF에서 '많이 본 뉴스'를 제외 (지면기사만 담을 때)")
+    parser.add_argument("--pdf-paper", type=int, default=0, metavar="N",
+                        help="지면기사도 신문사당 N건 PDF에 담기 (랭킹과 합산, 0=사용 안 함). "
+                             "랭킹은 네이버가 20건까지만 주므로 더 담으려면 이 옵션을 쓴다")
+    parser.add_argument("--pdf-split-press", action="store_true",
+                        help="신문사마다 PDF를 따로 저장 (파일명 끝에 _신문사)")
+    parser.add_argument("--pdf-merge-range", action="store_true",
+                        help="기간 수집 시 날짜별로 나누지 않고 전체를 하나의 PDF로 통합")
     args = parser.parse_args()
 
     if args.out_dir:
@@ -1457,7 +1590,8 @@ def main():
     print(f"- max_page: {args.max_page}, timeout: {args.timeout}s, delay: {args.delay}s")
     print(f"- retries: {args.retries}, backoff: {args.backoff}")
     pdf_mode_txt = "기사별 개별 파일" if args.pdf_split else "하나로 묶음"
-    print(f"- PDF 생성: {'예 (신문사당 ' + str(args.pdf_top) + '건, ' + pdf_mode_txt + ', 글자 ' + str(args.pdf_font_size) + 'pt, 딜레이 자동)' if args.pdf else '아니오(엑셀만)'}")
+    pdf_col_txt = "2단" if args.pdf_2col else "1단"
+    print(f"- PDF 생성: {'예 (신문사당 ' + str(args.pdf_top) + '건, ' + pdf_mode_txt + ', 글자 ' + str(args.pdf_font_size) + 'pt, ' + args.pdf_ratio + ' ' + pdf_col_txt + ', 딜레이 자동)' if args.pdf else '아니오(엑셀만)'}")
     if args.out_dir:
         print(f"- 저장 폴더: {args.out_dir}")
     if args.name_today:
@@ -1488,6 +1622,10 @@ def main():
         office_top = crawl_office_top_articles(session, args.timeout)
         if office_top:
             print(f"[정보] 언론사별 가장 많이 본 뉴스 {len(office_top)}건 수집 (오늘 날짜 파일에 포함)")
+
+    # 기간 통합 PDF용 누적 버퍼(--pdf-merge-range)
+    merged_articles: List[Dict] = []
+    merged_failures: List[Dict] = []
 
     for d_idx, date in enumerate(dates, 1):
         t0 = time.time()
@@ -1527,11 +1665,26 @@ def main():
             print(f"[경고] 저장할 기사가 없습니다. (엑셀 생성 안 함, {dt:.1f}s)")
 
         if args.pdf:
-            make_top_pdf(session, date, rankings, args.pdf_top,
-                         args.timeout, progress_width=args.progress_width,
-                         run_stamp=run_stamp, split=args.pdf_split,
-                         label=file_label, pdf_font_size=args.pdf_font_size,
-                         pdf_font_files=pdf_font_files)
+            if args.pdf_merge_range and len(dates) > 1:
+                # 기간 통합: 날짜마다 본문만 모아두고 마지막에 한 번에 PDF로 만든다
+                items = pick_pdf_items(rankings, all_articles, args.pdf_top,
+                                       args.pdf_paper,
+                                       use_ranking=not args.pdf_no_ranking,
+                                       use_paper=args.pdf_paper > 0)
+                arts, fails = fetch_pdf_bodies(session, items, date, args.timeout,
+                                               args.progress_width)
+                merged_articles.extend(arts)
+                merged_failures.extend(fails)
+            else:
+                make_top_pdf(session, date, rankings, args.pdf_top,
+                             args.timeout, progress_width=args.progress_width,
+                             run_stamp=run_stamp, split=args.pdf_split,
+                             label=file_label, pdf_font_size=args.pdf_font_size,
+                             pdf_font_files=pdf_font_files, pdf_ratio=args.pdf_ratio,
+                             pdf_two_col=args.pdf_2col,
+                             papers=all_articles, paper_top=args.pdf_paper,
+                             use_ranking=not args.pdf_no_ranking,
+                             split_press=args.pdf_split_press)
 
         if args.summary:
             print("— 신문사별 수집 요약 —")
@@ -1540,6 +1693,14 @@ def main():
                 press = OID_TO_NAME.get(oid, oid)
                 print(f"  - {press}: {per_press_counter.get(press, 0)}개")
             print()
+
+    if merged_articles:
+        span = f"{dates[0]}-{dates[-1]}"
+        write_top_pdfs(merged_articles, merged_failures, file_label or span, run_stamp,
+                       split=args.pdf_split, split_press=args.pdf_split_press,
+                       date=span, progress_width=args.progress_width,
+                       pdf_font_size=args.pdf_font_size, pdf_font_files=pdf_font_files,
+                       pdf_ratio=args.pdf_ratio, pdf_two_col=args.pdf_2col)
 
     dt_all = time.time() - t0_all
     print(f"\n[완료] 전체 완료: 생성된 엑셀 {total_files}개 / 날짜 {len(dates)}개 (총 {dt_all:.1f}s)")
@@ -1607,6 +1768,12 @@ class PdfGuiApp:
         self.pdf_font_var = tk.StringVar(value=settings.get("pdf_font_name", ""))
         self.pdf_font_custom = settings.get("pdf_font_custom", "")
         self.pdf_font_size_var = tk.IntVar(value=settings.get("pdf_font_size", DEFAULT_PDF_FONT_SIZE))
+        self.pdf_ratio_var = tk.StringVar(value=settings.get("pdf_ratio", DEFAULT_PDF_RATIO))
+        self.pdf_2col_var = tk.BooleanVar(value=settings.get("pdf_2col", False))
+        self.pdf_ranking_var = tk.BooleanVar(value=settings.get("pdf_ranking", True))
+        self.pdf_paper_var = tk.IntVar(value=settings.get("pdf_paper", 0))
+        self.pdf_split_press_var = tk.BooleanVar(value=settings.get("pdf_split_press", False))
+        self.pdf_merge_range_var = tk.BooleanVar(value=settings.get("pdf_merge_range", False))
         self.sched_time_var = tk.StringVar(value=settings.get("sched_time", "07:00"))
         self.keyword_var = tk.StringVar(value=settings.get("keyword", ""))
         self.keyword_pdf_var = tk.BooleanVar(value=settings.get("keyword_pdf", False))
@@ -1655,6 +1822,10 @@ class PdfGuiApp:
             pdf_font_size = self.pdf_font_size_var.get()
         except tk.TclError:
             pdf_font_size = DEFAULT_PDF_FONT_SIZE
+        try:
+            pdf_paper = self.pdf_paper_var.get()
+        except tk.TclError:
+            pdf_paper = 0
         data = {
             "task_mode": self.task_mode.get(),
             "out_excel": self.out_excel_var.get(),
@@ -1668,6 +1839,12 @@ class PdfGuiApp:
             "pdf_font_name": self.pdf_font_var.get(),
             "pdf_font_custom": self.pdf_font_custom,
             "pdf_font_size": pdf_font_size,
+            "pdf_ratio": self.pdf_ratio_var.get(),
+            "pdf_2col": self.pdf_2col_var.get(),
+            "pdf_ranking": self.pdf_ranking_var.get(),
+            "pdf_paper": pdf_paper,
+            "pdf_split_press": self.pdf_split_press_var.get(),
+            "pdf_merge_range": self.pdf_merge_range_var.get(),
             "sched_time": self.sched_time_var.get().strip(),
             "keyword": self.keyword_var.get().strip(),
             "keyword_pdf": self.keyword_pdf_var.get(),
@@ -1759,13 +1936,26 @@ class PdfGuiApp:
         self.pdf_opt_frame = ttk.LabelFrame(self.root, text="PDF 옵션")
         row = ttk.Frame(self.pdf_opt_frame)
         row.pack(fill="x", padx=4, pady=(4, 0))
-        ttk.Label(row, text="신문사당 본문 기사 수:").pack(side="left")
-        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pdf_top_var, width=5).pack(side="left", padx=(4, 12))
-        ttk.Label(row, text="저장 방식:").pack(side="left")
-        ttk.Radiobutton(row, text="하나의 PDF로 묶음", variable=self.pdf_split_var,
+        # 수집 대상: 랭킹은 네이버가 20건까지만 줘서 그게 상한, 지면기사는 건수 지정
+        ttk.Checkbutton(row, text="많이 본 뉴스", variable=self.pdf_ranking_var).pack(side="left")
+        ttk.Label(row, text="신문사당").pack(side="left", padx=(4, 0))
+        ttk.Spinbox(row, from_=1, to=20, textvariable=self.pdf_top_var, width=4).pack(side="left", padx=(4, 12))
+        ttk.Label(row, text="+ 지면기사 신문사당").pack(side="left")
+        ttk.Spinbox(row, from_=0, to=100, textvariable=self.pdf_paper_var,
+                    width=4).pack(side="left", padx=(4, 0))
+        ttk.Label(row, text="건 (0=사용 안 함)").pack(side="left", padx=(2, 0))
+
+        split_row = ttk.Frame(self.pdf_opt_frame)
+        split_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(split_row, text="저장 방식:").pack(side="left")
+        ttk.Radiobutton(split_row, text="하나의 PDF로 묶음", variable=self.pdf_split_var,
                         value=False).pack(side="left", padx=(4, 0))
-        ttk.Radiobutton(row, text="기사별 개별 PDF", variable=self.pdf_split_var,
+        ttk.Radiobutton(split_row, text="기사별 개별 PDF", variable=self.pdf_split_var,
                         value=True).pack(side="left", padx=(4, 0))
+        ttk.Checkbutton(split_row, text="신문사별로 나누기",
+                        variable=self.pdf_split_press_var).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(split_row, text="기간 전체를 하나로 통합",
+                        variable=self.pdf_merge_range_var).pack(side="left", padx=(12, 0))
 
         font_row = ttk.Frame(self.pdf_opt_frame)
         font_row.pack(fill="x", padx=4, pady=(4, 0))
@@ -1783,15 +1973,25 @@ class PdfGuiApp:
         self.font_custom_label.pack(side="left", padx=(4, 0))
         self._update_font_custom_label()
         ttk.Label(font_row, text="본문 크기(pt):").pack(side="left", padx=(12, 0))
-        ttk.Spinbox(font_row, from_=8, to=18, textvariable=self.pdf_font_size_var,
+        ttk.Spinbox(font_row, from_=8, to=20, textvariable=self.pdf_font_size_var,
                     width=4).pack(side="left", padx=(4, 0))
+
+        page_row = ttk.Frame(self.pdf_opt_frame)
+        page_row.pack(fill="x", padx=4, pady=(4, 0))
+        ttk.Label(page_row, text="용지 비율:").pack(side="left")
+        ttk.Combobox(page_row, textvariable=self.pdf_ratio_var, values=list(PDF_RATIOS),
+                     width=6, state="readonly").pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(page_row, text="본문 2단 조판",
+                        variable=self.pdf_2col_var).pack(side="left")
         pdf_help = (
             "· 각 신문사 '많이 본 뉴스' 랭킹에서 상위 몇 건까지 본문을 PDF에 담을지 정합니다.\n"
             "   (20 = TOP20 전체 / 엑셀의 랭킹 시트에는 값과 무관하게 항상 TOP20 전체가 들어감)\n"
             "· 저장 방식 — 묶음: 날짜별 PDF 1개 / 기사별: '기사별_날짜_시각' 폴더에 기사마다 PDF 1개씩\n"
             "· 요청 수 = 신문사 수 × 기사 수라서 값을 줄이면 수집 시간이 크게 짧아집니다.\n"
             "   예) 8곳 × 20건 = 160건(약 4분) / 8곳 × 5건 = 40건(약 1분) / 30곳 × 20건 = 600건(약 20분)\n"
-            "· 본문 요청 딜레이: 언론사 수에 따라 자동 조절(8곳 이하 약 1.3초, 많을수록 1.5~2.3초 무작위)"
+            "· 본문 요청 딜레이: 언론사 수에 따라 자동 조절(8곳 이하 약 1.3초, 많을수록 1.5~2.3초 무작위)\n"
+            "· 용지 비율 — A4(세로) 외에는 가로 297mm 고정 가로형. 16:9/21:9는 한 줄이 길어지므로\n"
+            "   '본문 2단 조판'을 함께 켜는 것을 권합니다(제목·언론사 줄은 항상 전폭)."
         )
         ttk.Label(self.pdf_opt_frame, text=pdf_help, foreground="gray25",
                   justify="left").pack(anchor="w", padx=8, pady=(2, 6))
@@ -1965,9 +2165,20 @@ class PdfGuiApp:
             args.append("--name-today")
         if self.out_pdf_var.get():
             args += ["--pdf", "--pdf-top", str(self.pdf_top_var.get()),
-                     "--pdf-font-size", str(self.pdf_font_size_var.get())]
+                     "--pdf-font-size", str(self.pdf_font_size_var.get()),
+                     "--pdf-ratio", self.pdf_ratio_var.get()]
             if self.pdf_split_var.get():
                 args.append("--pdf-split")
+            if not self.pdf_ranking_var.get():
+                args.append("--pdf-no-ranking")
+            if self.pdf_paper_var.get() > 0:
+                args += ["--pdf-paper", str(self.pdf_paper_var.get())]
+            if self.pdf_split_press_var.get():
+                args.append("--pdf-split-press")
+            if self.pdf_merge_range_var.get():
+                args.append("--pdf-merge-range")
+            if self.pdf_2col_var.get():
+                args.append("--pdf-2col")
             if self.pdf_font_custom:
                 args += ["--pdf-font", f'"{self.pdf_font_custom}"']
         return " ".join(args)
@@ -2107,7 +2318,9 @@ class PdfGuiApp:
             out = make_search_pdf(session, keyword, matches, DEFAULT_TIMEOUT,
                                   run_stamp=run_stamp, split=self.pdf_split_var.get(),
                                   pdf_font_size=self.pdf_font_size_var.get(),
-                                  pdf_font_files=pdf_font_files)
+                                  pdf_font_files=pdf_font_files,
+                                  pdf_ratio=self.pdf_ratio_var.get(),
+                                  pdf_two_col=self.pdf_2col_var.get())
             if out:
                 self.last_out_dir = out if os.path.isdir(out) else os.path.dirname(out)
 
@@ -2146,13 +2359,27 @@ class PdfGuiApp:
         if make_excel:
             outputs.append("Excel")
         if make_pdf:
-            outputs.append("PDF " + ("기사별" if self.pdf_split_var.get() else "묶음"))
+            src = []
+            if self.pdf_ranking_var.get():
+                src.append(f"랭킹{self.pdf_top_var.get()}")
+            if self.pdf_paper_var.get() > 0:
+                src.append(f"지면{self.pdf_paper_var.get()}")
+            outputs.append("PDF " + "+".join(src or ["대상없음"]) + " "
+                           + ("기사별" if self.pdf_split_var.get() else "묶음")
+                           + ("/신문사별" if self.pdf_split_press_var.get() else "")
+                           + ("/기간통합" if merge_range else "")
+                           + f"/{self.pdf_ratio_var.get()}"
+                           + f"/{self.pdf_font_size_var.get()}pt"
+                           + ("/2단" if self.pdf_2col_var.get() else ""))
         if do_kw:
             outputs.append(f"키워드추림('{keyword}')")
         self._log(f"[정보] 수집 시작: 날짜 {len(dates)}개 / 신문사 {len(oids)}곳 "
                   f"→ {', '.join(outputs)}")
 
         kw_all = []  # 키워드 추림 대상(여러 날짜 누적)
+        merge_range = self.pdf_merge_range_var.get()
+        merged_articles: List[Dict] = []   # 기간 통합 PDF용 누적 버퍼
+        merged_failures: List[Dict] = []
         for d_idx, date in enumerate(dates, 1):
             self._log(f"===== [{d_idx}/{len(dates)}] {date} =====")
 
@@ -2199,15 +2426,41 @@ class PdfGuiApp:
                         kw_all.append({"date": date, **art})
 
             if make_pdf:
-                out_path = make_top_pdf(
-                    session, date, rankings, self.pdf_top_var.get(), DEFAULT_TIMEOUT,
-                    run_stamp=run_stamp, split=self.pdf_split_var.get(),
-                    label=file_label, pdf_font_size=self.pdf_font_size_var.get(),
-                    pdf_font_files=pdf_font_files,
-                )
-                if out_path:
-                    # 기사별 모드는 폴더, 묶음 모드는 파일 경로를 돌려줌
-                    self.last_out_dir = out_path if os.path.isdir(out_path) else os.path.dirname(out_path)
+                if merge_range and len(dates) > 1:
+                    # 기간 통합: 날짜마다 본문만 모아두고 마지막에 한 번에 만든다
+                    items = pick_pdf_items(rankings, articles, self.pdf_top_var.get(),
+                                           self.pdf_paper_var.get(),
+                                           use_ranking=self.pdf_ranking_var.get(),
+                                           use_paper=self.pdf_paper_var.get() > 0)
+                    arts, fails = fetch_pdf_bodies(session, items, date, DEFAULT_TIMEOUT)
+                    merged_articles.extend(arts)
+                    merged_failures.extend(fails)
+                else:
+                    out_path = make_top_pdf(
+                        session, date, rankings, self.pdf_top_var.get(), DEFAULT_TIMEOUT,
+                        run_stamp=run_stamp, split=self.pdf_split_var.get(),
+                        label=file_label, pdf_font_size=self.pdf_font_size_var.get(),
+                        pdf_font_files=pdf_font_files,
+                        pdf_ratio=self.pdf_ratio_var.get(),
+                        pdf_two_col=self.pdf_2col_var.get(),
+                        papers=articles, paper_top=self.pdf_paper_var.get(),
+                        use_ranking=self.pdf_ranking_var.get(),
+                        split_press=self.pdf_split_press_var.get(),
+                    )
+                    if out_path:
+                        # 기사별 모드는 폴더, 묶음 모드는 파일 경로를 돌려줌
+                        self.last_out_dir = out_path if os.path.isdir(out_path) else os.path.dirname(out_path)
+
+        if merged_articles:
+            span = f"{dates[0]}-{dates[-1]}"
+            out_path = write_top_pdfs(
+                merged_articles, merged_failures, file_label or span, run_stamp,
+                split=self.pdf_split_var.get(), split_press=self.pdf_split_press_var.get(),
+                date=span, pdf_font_size=self.pdf_font_size_var.get(),
+                pdf_font_files=pdf_font_files, pdf_ratio=self.pdf_ratio_var.get(),
+                pdf_two_col=self.pdf_2col_var.get())
+            if out_path:
+                self.last_out_dir = out_path if os.path.isdir(out_path) else os.path.dirname(out_path)
 
         if do_kw:
             if kw_all:
