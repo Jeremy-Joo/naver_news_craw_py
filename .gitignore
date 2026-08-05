@@ -24,3 +24,5 @@ gui_settings.json
 *.zip
 main - 복사본.py
 _dates.txt
+pull.bat
+push.bat
