@@ -38,7 +38,7 @@ from bs4 import BeautifulSoup
 import pandas as pd
 from openpyxl.utils import get_column_letter
 from fpdf import FPDF
-from fpdf.enums import WrapMode
+from fpdf.enums import WrapMode, MethodReturnValue
 
 try:
     import tkinter as tk
@@ -141,6 +141,10 @@ DEFAULT_PDF_RATIO = "A4"
 # 2단 조판의 단 간격(mm)과 줄 높이 배수(hgt()의 0.62mm/pt를 배수로 환산한 값)
 PDF_COLUMN_GUTTER = 8
 PDF_LINE_HEIGHT_RATIO = 1.76
+# 2단 조판에서 마지막 페이지에 남는 잔량이 한 단 용량의 이 비율 이하이면
+# 그 페이지만 2단을 풀고 전폭 1단으로 흘린다(좁은 단에 몇 줄만 남는 모양 방지).
+# 1.0 = 오른쪽 단까지 안 넘어가는 잔량은 전부 전폭 처리(왼쪽 단만 쓰이면 2단이 무의미).
+PDF_TAIL_FULLWIDTH_RATIO = 1.0
 
 # 시스템 폰트 폴더(글꼴 목록 및 '직접 선택' 대화상자 시작 위치)
 def system_fonts_dir() -> str:
@@ -1011,15 +1015,68 @@ def build_pdf(articles: List[Dict], failures: List[Dict], out_path: str,
     def line(text: str, height: float):
         pdf.multi_cell(0, height, text, wrapmode=WrapMode.CHAR, new_x="LMARGIN", new_y="NEXT")
 
+    def col_flow(text: str):
+        with pdf.text_columns(ncols=2, gutter=PDF_COLUMN_GUTTER,
+                              line_height=PDF_LINE_HEIGHT_RATIO,
+                              wrapmode=WrapMode.CHAR) as cols:
+            cols.write(text)
+
+    def split_tail(text: str) -> Tuple[str, str]:
+        """2단 조판의 마지막 페이지에 떨어질 잔량을 미리 계산해 (앞부분, 잔량)으로 자른다.
+
+        fpdf2의 text_columns는 왼쪽 단을 페이지 바닥까지 채운 뒤 오른쪽 단으로 넘어가므로,
+        잔량이 두어 줄뿐이면 마지막 페이지가 '좁은 왼쪽 단에 몇 줄 + 나머지 백지'가 된다.
+        그 페이지만 전폭 1단으로 돌리기 위해 자를 지점을 찾는다.
+        잔량이 넉넉하거나(2단이 제 역할을 함) 위치 추적에 실패하면 ("", "")를 돌려
+        기존 2단 흐름을 그대로 쓰게 한다.
+        줄 높이·단 폭은 text_columns가 쓰는 값과 같아야 하므로 그대로 재현해서 계산한다.
+        """
+        line_h = pdf.font_size * PDF_LINE_HEIGHT_RATIO   # text_columns의 줄 높이(mm)
+        col_w = (pdf.w - pdf.l_margin - pdf.r_margin - PDF_COLUMN_GUTTER) / 2
+        lines = pdf.multi_cell(w=col_w, h=line_h, text=text, wrapmode=WrapMode.CHAR,
+                               dry_run=True, output=MethodReturnValue.LINES,
+                               new_x="LMARGIN", new_y="NEXT")
+        if not lines:
+            return "", ""
+        bottom = pdf.h - pdf.b_margin
+        # 한 단에 들어가는 줄 수. 첫 페이지는 제목/메타가 차지한 만큼 줄어든다.
+        first_cap = int((bottom - max(pdf.t_margin, pdf.y)) / line_h + 1e-9)
+        page_cap = int((bottom - pdf.t_margin) / line_h + 1e-9)
+        if first_cap < 1 or page_cap < 1:
+            return "", ""
+        if len(lines) <= first_cap * 2:      # 한 페이지로 끝나는 기사
+            tail_n, col_cap = len(lines), first_cap
+        else:
+            rest = len(lines) - first_cap * 2
+            tail_n = rest % (page_cap * 2) or page_cap * 2   # 딱 떨어지면 마지막 페이지가 꽉 찬 것
+            col_cap = page_cap
+        if tail_n > col_cap * PDF_TAIL_FULLWIDTH_RATIO:
+            return "", ""                    # 잔량이 충분 → 2단 유지
+        # 잘라낸 줄들을 원문에서 순서대로 훑어 자를 위치(문자 오프셋)를 구한다.
+        cut = 0
+        for wrapped in lines[:len(lines) - tail_n]:
+            piece = wrapped.strip()
+            if not piece:                    # 빈 줄(문단 사이)은 건너뛴다
+                continue
+            idx = text.find(piece, cut)
+            if idx < 0:
+                return "", ""
+            cut = idx + len(piece)
+        return text[:cut], text[cut:].strip()
+
     # 본문은 2단 조판 옵션에 따라 흐름이 달라진다(제목/메타는 항상 전폭).
     def body_block(text: str):
         if not two_col:
             line(text, hgt(font_size))
             return
-        with pdf.text_columns(ncols=2, gutter=PDF_COLUMN_GUTTER,
-                              line_height=PDF_LINE_HEIGHT_RATIO,
-                              wrapmode=WrapMode.CHAR) as cols:
-            cols.write(text)
+        head, tail = split_tail(text)
+        if not tail:                         # 잔량이 넉넉함 → 통째로 2단
+            col_flow(text)
+            return
+        if head:
+            col_flow(head)
+            pdf.add_page()
+        line(tail, hgt(font_size))           # 마지막 페이지 잔량만 전폭 1단
 
     for art in articles:
         pdf.add_page()
