@@ -2391,6 +2391,7 @@ class PdfGuiApp:
     def _job_crawl(self, dates: list):
         make_excel = self.out_excel_var.get()
         make_pdf = self.out_pdf_var.get()
+        merge_range = self.pdf_merge_range_var.get()
         do_kw = self.task_mode.get() == "collect_kw"  # 수집+키워드 분류 모드
         keyword = self.keyword_var.get().strip()
         # 키워드 분류는 지면기사 제목을 대상으로 하므로 그때도 목록 수집이 필요
@@ -2434,7 +2435,6 @@ class PdfGuiApp:
                   f"→ {', '.join(outputs)}")
 
         kw_all = []  # 키워드 추림 대상(여러 날짜 누적)
-        merge_range = self.pdf_merge_range_var.get()
         merged_articles: List[Dict] = []   # 기간 통합 PDF용 누적 버퍼
         merged_failures: List[Dict] = []
         for d_idx, date in enumerate(dates, 1):
