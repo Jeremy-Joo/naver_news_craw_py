@@ -6,6 +6,9 @@ startDate: 2026-01-13
 updatedDate: 2026-09-07
 featured: false
 publish: true
+links:
+  - text: GitHub
+    href: https://github.com/Jeremy-Joo/naver_news_craw_py
 ---
 
 날짜와 신문사를 고르고 실행하면 그날 종이신문에 실린 기사 목록이 엑셀 파일로 나옵니다. 지면을 제공하는 언론사 30곳 가운데 고를 수 있고 기본은 8곳입니다. 며칠 치를 한 번에 모을 수도 있습니다.
